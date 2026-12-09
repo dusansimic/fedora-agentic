@@ -1,0 +1,129 @@
+min_version = "2026.11.0"
+
+[tools]
+cosign = "latest"
+"aqua:coreos/butane" = "latest"
+shellcheck = "latest"
+shfmt = "latest"
+actionlint = "latest"
+hadolint = "latest"
+taplo = "latest"
+jq = "latest"
+
+[env]
+_.file = "image.env"
+# Sanitized repo dir name. Each git worktree gets its own local image tag.
+LOCAL_TAG = "{{ cwd | basename | lower | replace(from='_', to='-') | replace(from=' ', to='-') }}"
+
+[tasks.build]
+description = "Build the image locally. Tag: localhost/$IMAGE_NAME:$LOCAL_TAG (override: usage arg or LOCAL_TAG env)"
+usage = 'arg "[tag]" help="Image tag" default=""'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tag="${usage_tag:-}"
+tag="${tag:-$LOCAL_TAG}"
+cpus="0-$(( $(nproc) - 3 ))"
+# Podman does not invalidate the RUN cache when the bind-mounted ctx stage
+# changes. Hash all build inputs (content + mode) into a build arg instead.
+ctx_hash="$(find build_files system_files keys -type f -printf '%m %p\n' -exec sha256sum {} + | sort | sha256sum | cut -c1-16)"
+args=(--build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "BASE_TAG=$BASE_TAG"
+  --build-arg "CTX_HASH=$ctx_hash"
+  -t "localhost/${IMAGE_NAME}:${tag}")
+tok="${GITHUB_TOKEN:-}"
+[[ -n "$tok" ]] || tok="$(gh auth token 2>/dev/null || true)"
+if [[ -n "$tok" ]]; then
+  args+=(--secret "id=GITHUB_TOKEN,env=_GH_TOK")
+fi
+# Rootless podman often lacks the cpuset cgroup controller. Use the flag when
+# it is delegated, otherwise pin with taskset (children inherit the affinity).
+pin=()
+if grep -qw cpuset "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers" 2>/dev/null; then
+  args+=(--cpuset-cpus "$cpus")
+else
+  pin=(taskset -c "$cpus")
+fi
+# One build at a time per checkout: parallel builds share the dnf cache mount.
+mkdir -p .state
+exec 9>.state/build.lock
+flock 9
+_GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
+'''
+
+[tasks.lint]
+description = "shellcheck, shfmt, hadolint, actionlint, taplo"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mapfile -t sh < <(find build_files tests scripts system_files -type f \( -name '*.sh' -o -name '*.bash' -o -path '*/usr/libexec/*' -o -path '*/usr/bin/*' \) 2>/dev/null)
+if [[ -n "${sh[*]:-}" ]]; then
+  shellcheck "${sh[@]}"
+  shfmt -d -i 0 -ci "${sh[@]}"
+fi
+hadolint Containerfile
+if compgen -G ".github/workflows/*.y*ml" >/dev/null; then actionlint; fi
+taplo check mise.toml
+'''
+
+[tasks."test:smoke"]
+description = "Run tests/container-smoke.sh against the local image"
+usage = 'arg "[tag]" help="Image tag" default=""'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tag="${usage_tag:-}"
+tag="${tag:-$LOCAL_TAG}"
+tests/container-smoke.sh "localhost/${IMAGE_NAME}:${tag}"
+'''
+
+[tasks.ports]
+description = "Write .state/ports.env (hash of repo path, range 20000-29999)"
+run = "scripts/ports.sh"
+
+[tasks.butane]
+description = "Render .state/<hostname>.ign from env vars (see butane/README.md)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+out="$(scripts/render-butane.sh)"
+echo "Ignition file: $out"
+echo "Install: sudo coreos-installer install /dev/X --ignition-file $out"
+'''
+
+[tasks."vm:registry"]
+description = "Start the local registry (rootless podman) and push the local image to it"
+usage = 'arg "[tag]" help="Image tag" default=""'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec scripts/vm.sh registry "${usage_tag:-}"
+'''
+
+[tasks."vm:up"]
+description = "Boot a Fedora CoreOS VM that autorebases to the image in the local registry"
+usage = 'arg "[tag]" help="Image tag" default=""'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec scripts/vm.sh up "${usage_tag:-}"
+'''
+
+[tasks."vm:ssh"]
+description = "ssh into the VM as core (throwaway key)"
+run = "scripts/vm.sh ssh"
+
+[tasks."vm:test"]
+description = "Run tests/vm-acceptance.sh against the running VM"
+run = "tests/vm-acceptance.sh"
+
+[tasks."vm:down"]
+description = "Stop the VM and the registry (--purge removes VM state, keeps the FCOS base)"
+usage = 'flag "--purge" help="Remove overlay and VM state"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${usage_purge:-}" == true ]]; then
+  exec scripts/vm.sh down --purge
+fi
+exec scripts/vm.sh down
+'''

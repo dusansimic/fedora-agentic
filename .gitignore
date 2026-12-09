@@ -1,0 +1,7 @@
+.state/
+cosign.key
+*.ign
+*.qcow2
+*.qcow2.xz
+*.iso
+.env
