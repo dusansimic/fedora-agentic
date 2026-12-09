@@ -20,10 +20,10 @@ fi
 echo "$out"
 grep -q '^ConditionPathExistsGlob=/etc/fedora-agentic/secrets/\*$' "/usr/lib/systemd/system/$unit"
 
-tailscale up --help 2>&1 | grep -q -- '--auth-key'
-netbird up --help 2>&1 | grep -q -- '--setup-key-file'
-netbird up --help 2>&1 | grep -q -- '--management-url'
-netbird up --help 2>&1 | grep -q -- '--daemon-addr' || netbird --help 2>&1 | grep -q -- '--daemon-addr'
+grep -q -- '--auth-key' < <(tailscale up --help 2>&1)
+grep -q -- '--setup-key-file' < <(netbird up --help 2>&1)
+grep -q -- '--management-url' < <(netbird up --help 2>&1)
+grep -q -- '--daemon-addr' < <(netbird up --help 2>&1) || grep -q -- '--daemon-addr' < <(netbird --help 2>&1)
 
 zone="$(firewall-offline-cmd --zone=trusted --list-interfaces)"
 echo "trusted interfaces: $zone"

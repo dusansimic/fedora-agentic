@@ -75,7 +75,7 @@ t_services() {
 		}
 		echo "$s: $out"
 	done
-	core 'systemctl is-enabled docker.service' | grep -qx enabled
+	grep -qx enabled < <(core 'systemctl is-enabled docker.service')
 	local zone
 	zone="$(core 'sudo firewall-cmd --zone=trusted --list-interfaces')"
 	echo "trusted: $zone"
@@ -103,7 +103,7 @@ t_tools_carol() {
 }
 
 t_docker_alice() {
-	vm alice 'docker run --rm docker.io/library/hello-world' | grep -q 'Hello from Docker'
+	grep -q 'Hello from Docker' < <(vm alice 'docker run --rm docker.io/library/hello-world')
 }
 t_docker_bob() {
 	local out
@@ -134,14 +134,14 @@ t_set_shell() {
 t_toolbox() {
 	set -e
 	vm alice 'toolbox create -y'
-	vm alice 'toolbox run cat /etc/os-release' | grep -q '^NAME='
+	grep -q '^NAME=' < <(vm alice 'toolbox run cat /etc/os-release')
 }
 
 t_tmux() {
 	set -e
 	vm alice 'tmux new-session -d -s keep "sleep 3000"'
 	sleep 3
-	vm alice 'tmux ls' | grep -q '^keep:'
+	grep -q '^keep:' < <(vm alice 'tmux ls')
 	[[ "$(vm alice 'loginctl show-user alice -p Linger')" == Linger=yes ]]
 }
 
@@ -164,7 +164,7 @@ t_virt() {
 	done
 	[[ "$state" == running ]]
 	[[ "$leases" -ge 1 ]] || echo "WARNING: no DHCP lease seen"
-	vm alice 'docker ps --filter name=keep --format "{{.Status}}"' | grep -q Up
+	grep -q Up < <(vm alice 'docker ps --filter name=keep --format "{{.Status}}"')
 	vm alice 'virsh -c qemu:///system destroy cirros-test; virsh -c qemu:///system undefine cirros-test --nvram || virsh -c qemu:///system undefine cirros-test'
 	vm alice 'docker rm -f keep'
 	core 'sudo rm -f /var/lib/libvirt/images/cirros-test.img'
@@ -183,7 +183,7 @@ t_docker_bind() {
 t_admin() {
 	set -e
 	core "sudo agentic-user add dave --key '$pubkey' --admin"
-	vm dave 'id -nG' | tr ' ' '\n' | grep -qx sudo
+	grep -qx sudo < <(vm dave 'id -nG' | tr ' ' '\n')
 	vm dave 'sudo -n true'
 }
 

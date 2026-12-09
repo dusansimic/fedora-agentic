@@ -15,7 +15,7 @@ agentic-user add "$name" --key "$key" --shell fish --docker
 [[ "$(getent passwd "$name" | cut -d: -f7)" == /usr/bin/fish ]] || fail "shell is not fish"
 home="$(getent passwd "$name" | cut -d: -f6)"
 [[ "$(readlink -f "$home")" == "/var/home/$name" ]] || fail "home is $home"
-id -nG "$name" | tr ' ' '\n' | grep -qx docker || fail "not in group docker"
+grep -qx docker < <(id -nG "$name" | tr ' ' '\n') || fail "not in group docker"
 grep -q "^${name}:" /etc/subuid || fail "no subuid"
 grep -q "^${name}:" /etc/subgid || fail "no subgid"
 [[ "$(stat -c %a "$home/.ssh")" == 700 ]] || fail ".ssh mode"
@@ -28,7 +28,7 @@ grep -qxF "$key" "$home/.ssh/authorized_keys" || fail "key missing"
 if agentic-user add 'Bad Name' 2>/dev/null; then fail "bad name accepted"; fi
 if agentic-user add other --shell csh 2>/dev/null; then fail "bad shell accepted"; fi
 
-agentic-user list | tee /dev/stderr | grep -q "^${name} .*fish.*docker" || fail "list"
+grep -q "^${name} .*fish.*docker" < <(agentic-user list | tee /dev/stderr) || fail "list"
 
 agentic-user set-shell "$name" zsh
 [[ "$(getent passwd "$name" | cut -d: -f7)" == /usr/bin/zsh ]] || fail "set-shell"
@@ -42,7 +42,7 @@ run_as() {
 
 # --admin uses group sudo (passwordless rule), not wheel.
 agentic-user add "$name" --admin
-id -nG "$name" | tr ' ' '\n' | grep -qx sudo || fail "--admin did not add group sudo"
+grep -qx sudo < <(id -nG "$name" | tr ' ' '\n') || fail "--admin did not add group sudo"
 # Re-adding without --shell keeps the shell (set to zsh above).
 [[ "$(getent passwd "$name" | cut -d: -f7)" == /usr/bin/zsh ]] || fail "re-add reset the shell"
 
@@ -74,8 +74,8 @@ mv "$home/.ssh.real" "$home/.ssh"
 agentic-user add "$name" --key "$key"
 [[ "$(stat -c %a "$home/.ssh/authorized_keys")" == 600 ]] || fail "authorized_keys mode after recovery"
 
-run_as mise tasks | grep -q agentic:bootstrap || fail "task not listed"
-run_as mise run agentic:bootstrap -- --help | grep -q rootless-docker || fail "task args"
+grep -q agentic:bootstrap < <(run_as mise tasks) || fail "task not listed"
+grep -q rootless-docker < <(run_as mise run agentic:bootstrap -- --help) || fail "task args"
 run_as mise run agentic:bootstrap
 [[ -e "$home/.local/state/fedora-agentic/bootstrapped" ]] || fail "no marker"
 [[ -e "$home/.config/mise/config.toml" ]] || fail "no user mise config"
