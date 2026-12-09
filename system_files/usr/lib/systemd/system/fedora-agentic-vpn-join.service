@@ -1,0 +1,21 @@
+[Unit]
+Description=Join Tailscale and NetBird from key files
+Documentation=file:///usr/libexec/fedora-agentic/vpn-join
+After=network-online.target tailscaled.service netbird.service
+Wants=network-online.target tailscaled.service netbird.service
+ConditionPathExistsGlob=/etc/fedora-agentic/secrets/*
+# At most 5 starts per hour. Without a key file the unit does not run at all.
+StartLimitIntervalSec=1h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# multi-user.target waits for this unit, so bound the total time.
+TimeoutStartSec=5min
+ExecStart=/usr/libexec/fedora-agentic/vpn-join
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
