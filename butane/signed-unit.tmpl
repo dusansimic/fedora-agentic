@@ -1,0 +1,20 @@
+    - name: fedora-agentic-signed-autorebase.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=fedora-agentic autorebase to signed OCI and reboot
+        ConditionPathExists=/etc/fedora-agentic-autorebase/unverified
+        ConditionPathExists=!/etc/fedora-agentic-autorebase/signed
+        After=network-online.target fedora-agentic-vpn-join.service
+        Wants=network-online.target
+        [Service]
+        Type=oneshot
+        Restart=on-failure
+        RestartSec=60
+        StandardOutput=journal+console
+        ExecStart=/usr/bin/rpm-ostree rebase --bypass-driver ostree-image-signed:docker://@@IMAGE_REF@@
+        ExecStart=/usr/bin/touch /etc/fedora-agentic-autorebase/signed
+        ExecStart=/usr/bin/systemctl disable fedora-agentic-signed-autorebase.service
+        ExecStart=/usr/bin/systemctl reboot
+        [Install]
+        WantedBy=multi-user.target

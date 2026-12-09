@@ -1,0 +1,26 @@
+# Systemd part of the Butane config. scripts/render-butane.sh fills the @@...@@
+# tokens and adds the passwd and storage parts. Stage logic follows uCore
+# examples/ucore-autorebase.butane.
+systemd:
+  units:
+    - name: fedora-agentic-unsigned-autorebase.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=fedora-agentic autorebase to unsigned OCI and reboot
+        ConditionPathExists=!/etc/fedora-agentic-autorebase/unverified
+        ConditionPathExists=!/etc/fedora-agentic-autorebase/signed
+        After=network-online.target fedora-agentic-vpn-join.service
+        Wants=network-online.target
+        [Service]
+        Type=oneshot
+        Restart=on-failure
+        RestartSec=60
+        StandardOutput=journal+console
+        ExecStart=/usr/bin/rpm-ostree rebase --bypass-driver ostree-unverified-registry:@@IMAGE_REF@@
+        ExecStart=/usr/bin/touch /etc/fedora-agentic-autorebase/unverified
+        ExecStart=/usr/bin/systemctl disable fedora-agentic-unsigned-autorebase.service
+        ExecStart=/usr/bin/systemctl reboot
+        [Install]
+        WantedBy=multi-user.target
+@@SIGNED_UNIT@@
