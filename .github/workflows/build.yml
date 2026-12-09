@@ -1,0 +1,167 @@
+---
+name: Build container image
+on:
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: '05 10 * * *'  # 10:05 UTC every day
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/README.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  # Never cancel a main run: it could stop between push and sign.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build_push:
+    name: Build, test, push and sign
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # Publish only outside pull requests and only from the default branch.
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require public key for publishing
+        if: env.PUBLISH == 'true'
+        run: |
+          if [[ ! -f keys/cosign.pub ]]; then
+            echo "::error::keys/cosign.pub is missing. Refusing to publish an unsigned image."
+            exit 1
+          fi
+
+      - name: Maximize build space
+        uses: ublue-os/remove-unwanted-software@cc0becac701cf642c8f0a6613bbdaf5dc36b259e # v9
+
+      - name: Install mise
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install: true
+          cache: true
+
+      - name: Lint
+        run: mise run lint
+
+      - name: Prepare names and tags
+        id: prep
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          set -a
+          source image.env
+          set +a
+          registry="ghcr.io/${OWNER,,}"
+          registry="${registry,,}"
+          name="${IMAGE_NAME,,}"
+          {
+            echo "base_image=${BASE_IMAGE}"
+            echo "base_tag=${BASE_TAG}"
+            echo "image=${registry}/${name}"
+            echo "name=${name}"
+            echo "date=$(date -u +%Y%m%d)"
+            echo "short_sha=${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          NAME: ${{ steps.prep.outputs.name }}
+          BASE_IMAGE: ${{ steps.prep.outputs.base_image }}
+          BASE_TAG: ${{ steps.prep.outputs.base_tag }}
+          GH_TOKEN_SECRET: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          podman build \
+            --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+            --build-arg "BASE_TAG=${BASE_TAG}" \
+            --secret "id=GITHUB_TOKEN,env=GH_TOKEN_SECRET" \
+            --label "org.opencontainers.image.title=${NAME}" \
+            --label "org.opencontainers.image.source=${REPO_URL}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.base.name=${BASE_IMAGE}:${BASE_TAG}" \
+            -t "${IMAGE}:stable" \
+            .
+
+      - name: Smoke tests
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+        run: tests/container-smoke.sh "${IMAGE}:stable"
+
+      - name: Login to GitHub Container Registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push to GHCR (unique tag only)
+        id: push
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          SHORT_SHA: ${{ steps.prep.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          # Only the unique sha tag is pushed now. The stable tags move after signing.
+          podman push --digestfile="${RUNNER_TEMP}/digest" "${IMAGE}:stable" "docker://${IMAGE}:sha-${SHORT_SHA}"
+          echo "digest=$(<"${RUNNER_TEMP}/digest")" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        if: env.PUBLISH == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          # Be careful when upgrading major versions.
+          cosign-release: 'v3.1.6'
+
+      - name: Sign image
+        if: env.PUBLISH == 'true'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
+          COSIGN_PASSWORD: ''
+          IMAGE: ${{ steps.prep.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          # Old bundle format: containers/image and rpm-ostree cannot read the new one yet.
+          # https://github.com/containers/container-libs/issues/388
+          # https://github.com/coreos/rpm-ostree/issues/5509
+          cosign sign -y --new-bundle-format=false --use-signing-config=false \
+            --key env://COSIGN_PRIVATE_KEY "${IMAGE}@${DIGEST}"
+
+      - name: Verify signature
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          cosign verify --key keys/cosign.pub "${IMAGE}@${DIGEST}"
+
+      - name: Publish tags
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DATE: ${{ steps.prep.outputs.date }}
+        run: |
+          set -euo pipefail
+          # Copy the signed digest to the tags. The signature is bound to the digest.
+          for tag in "stable-${DATE}" stable; do
+            skopeo copy --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${IMAGE}:${tag}"
+          done

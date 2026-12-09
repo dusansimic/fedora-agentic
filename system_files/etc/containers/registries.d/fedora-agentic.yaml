@@ -1,0 +1,3 @@
+docker:
+  ghcr.io/dusansimic/fedora-agentic:
+    use-sigstore-attachments: true
