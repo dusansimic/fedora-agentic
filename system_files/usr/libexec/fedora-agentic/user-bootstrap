@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# fedora-agentic: set up the account of the current user.
+# Run as the user: mise run agentic:bootstrap [-- OPTIONS] [REPO]
+set -euo pipefail
+
+usage() {
+	cat <<'USAGE'
+Usage: mise run agentic:bootstrap -- [--rootless-docker] [--dotfiles GIT_URL] [REPO]
+
+Set up the account of the current user. Run it as the user, not as root.
+
+  REPO, --dotfiles GIT_URL  Git URL (or OWNER/REPO) to adopt with
+                            "mise bootstrap --adopt". The repository can hold
+                            global mise config or a setup repository made by
+                            "mise dot origin set". Without it, a minimal
+                            ~/.config/mise/config.toml is created.
+  --rootless-docker         Install rootless Docker for this user and set
+                            DOCKER_HOST in the mise config.
+  -h, --help                Show this help.
+USAGE
+}
+
+die() {
+	echo "user-bootstrap: $*" >&2
+	exit 1
+}
+
+repo=""
+rootless_docker=0
+while (($#)); do
+	case "$1" in
+		-h | --help)
+			usage
+			exit 0
+			;;
+		--rootless-docker) rootless_docker=1 ;;
+		--dotfiles)
+			(($# >= 2)) || die "--dotfiles needs a value"
+			repo="$2"
+			shift
+			;;
+		--dotfiles=*) repo="${1#--dotfiles=}" ;;
+		--)
+			shift
+			continue
+			;;
+		-*) die "unknown option: $1" ;;
+		*)
+			[[ -z "$repo" ]] || die "more than one repository given"
+			repo="$1"
+			;;
+	esac
+	shift
+done
+
+[[ "$(id -u)" -ne 0 ]] || die "run this as a normal user, not as root"
+[[ -n "${HOME:-}" && -d "$HOME" ]] || die "HOME is not set or does not exist"
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/mise"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fedora-agentic"
+summary=()
+
+# 1. Dotfiles or minimal config.
+if [[ -n "$repo" ]]; then
+	echo "==> Adopting $repo"
+	mise bootstrap --adopt "$repo" -y
+	summary+=("adopted $repo")
+fi
+if [[ ! -e "$config_dir/config.toml" ]]; then
+	mkdir -p "$config_dir"
+	cat >"$config_dir/config.toml" <<'TOML'
+# Personal mise config. It overrides the system config in /etc/mise/config.toml.
+# Add tools here, for example:
+#   [tools]
+#   go = "latest"
+# Or adopt a dotfiles repository: mise run agentic:bootstrap -- <git-url>
+[tools]
+TOML
+	summary+=("created $config_dir/config.toml")
+fi
+
+# 2. Rootless podman socket. A user bus can be missing (ssh without linger).
+if systemctl --user enable --now podman.socket >/dev/null 2>&1; then
+	summary+=("podman.socket enabled")
+else
+	echo "warning: could not enable podman.socket (no user systemd bus?)." >&2
+	echo "         Log in again and run: systemctl --user enable --now podman.socket" >&2
+	summary+=("podman.socket NOT enabled")
+fi
+
+# 3. Optional rootless Docker.
+if ((rootless_docker)); then
+	echo "==> Installing rootless Docker"
+	if dockerd-rootless-setuptool.sh install; then
+		# Own drop-in: never edit config.toml, an adopted repository can own it.
+		mkdir -p "$config_dir/conf.d"
+		cat >"$config_dir/conf.d/50-fedora-agentic-docker.toml" <<TOML
+[env]
+DOCKER_HOST = "unix://{{ get_env(name='XDG_RUNTIME_DIR', default='/run/user/$(id -u)') }}/docker.sock"
+TOML
+		summary+=("rootless Docker installed, DOCKER_HOST set in conf.d/50-fedora-agentic-docker.toml")
+	else
+		echo "warning: rootless Docker setup failed. Check the output above." >&2
+		summary+=("rootless Docker FAILED")
+	fi
+fi
+
+# 4. Marker. The login hint stops after this.
+mkdir -p "$state_dir"
+date -u +%FT%TZ >"$state_dir/bootstrapped"
+
+echo
+echo "fedora-agentic bootstrap done:"
+printf '  - %s\n' "${summary[@]}"
+echo "Open a new shell to load the mise activation."

@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# fedora-agentic: manage login users. Root only.
+set -euo pipefail
+
+usage() {
+	cat <<'USAGE'
+Usage: agentic-user COMMAND [ARGS]
+
+Commands:
+  add NAME [OPTIONS]      Create a user
+  remove NAME [--keep-home]
+                          Delete a user (and the home directory unless --keep-home)
+  list                    List regular users (UID >= 1000)
+  set-shell NAME SHELL    Change the login shell (bash, zsh or fish)
+  help                    Show this help
+
+Options of add:
+  --github USER           Add the SSH keys of github.com/USER (repeatable)
+  --key "PUBKEY"          Add one SSH public key (repeatable)
+  --shell bash|zsh|fish   Login shell (default: bash; an existing user keeps its shell)
+  --admin                 Add to group sudo (passwordless sudo)
+  --docker                Add to group docker (SECURITY: root-equivalent)
+  --virt                  Add to group libvirt (SECURITY: root-equivalent)
+
+Linger is enabled for each user, so user services (podman, agents) keep running
+after logout. Rootless podman is ready (subuid and subgid are set).
+USAGE
+}
+
+die() {
+	echo "agentic-user: $*" >&2
+	exit 1
+}
+
+warn() {
+	echo "agentic-user: $*" >&2
+}
+
+validate_name() {
+	[[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid user name: '$1' (use a-z, 0-9, _ and -; max 32)"
+}
+
+shell_path() {
+	local p
+	case "$1" in
+		bash | zsh | fish) p="/usr/bin/$1" ;;
+		*) die "unsupported shell: '$1' (use bash, zsh or fish)" ;;
+	esac
+	grep -qx "$p" /etc/shells || die "$p is not listed in /etc/shells"
+	[[ -x "$p" ]] || die "$p is not installed"
+	echo "$p"
+}
+
+join_by() {
+	local IFS="$1"
+	shift
+	echo "$*"
+}
+
+shell_name() {
+	basename "$1"
+}
+
+# Print the home directory of $1. Refuse a symlink or a home owned by someone else.
+check_home() {
+	local home
+	home="$(getent passwd "$1" | cut -d: -f6)"
+	[[ -n "$home" && "$home" == /* ]] || die "$1 has no valid home directory"
+	[[ ! -L "$home" ]] || die "home of $1 ($home) is a symlink. Refusing."
+	[[ -d "$home" ]] || die "home of $1 ($home) is not a directory"
+	[[ "$(stat -c %U "$home")" == "$1" ]] || die "home of $1 ($home) is not owned by $1. Refusing."
+	printf '%s\n' "$home"
+}
+
+ensure_regular_user() {
+	local uid
+	id "$1" >/dev/null 2>&1 || die "no such user: $1"
+	uid="$(id -u "$1")"
+	((uid >= 1000 && uid < 60000)) || die "$1 is not a regular user (UID $uid)"
+}
+
+enable_linger() {
+	local name="$1"
+	if loginctl enable-linger "$name" >/dev/null 2>&1; then
+		return 0
+	fi
+	# No systemd running (container): create the file that logind reads at boot.
+	mkdir -p /var/lib/systemd/linger
+	touch "/var/lib/systemd/linger/$name"
+}
+
+disable_linger() {
+	loginctl disable-linger "$1" >/dev/null 2>&1 || true
+	rm -f "/var/lib/systemd/linger/$1"
+}
+
+has_linger() {
+	[[ -e "/var/lib/systemd/linger/$1" ]]
+}
+
+ensure_subids() {
+	local name="$1" file flag start
+	for file in subuid subgid; do
+		if grep -q "^${name}:" "/etc/$file" 2>/dev/null; then
+			continue
+		fi
+		start="$(awk -F: 'BEGIN{m=99999} {e=$2+$3-1; if(e>m)m=e} END{print m+1}' "/etc/$file" 2>/dev/null || echo 100000)"
+		[[ "$file" == subuid ]] && flag=--add-subuids || flag=--add-subgids
+		usermod "$flag" "${start}-$((start + 65535))" "$name"
+	done
+}
+
+# One SSH public key per line: known key type, base64 blob, optional comment.
+valid_key() {
+	local k="$1"
+	local re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/]+=*([[:space:]]+[^[:cntrl:]]*)?$'
+	[[ "$k" != *$'\n'* && "$k" != *$'\r'* ]] || return 1
+	[[ "$k" =~ $re ]]
+}
+
+fetch_github_keys() {
+	local gh="$1" out
+	[[ "$gh" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,38})$ ]] || die "invalid GitHub user name: '$gh'"
+	out="$(curl -fsSL --max-time 30 "https://github.com/${gh}.keys")" ||
+		die "could not fetch keys of GitHub user '$gh'"
+	[[ -n "${out//[[:space:]]/}" ]] || die "GitHub user '$gh' has no public SSH keys"
+	printf '%s\n' "$out"
+}
+
+cmd_add() {
+	local name="${1:-}"
+	[[ -n "$name" ]] || die "add: missing user name"
+	shift
+	validate_name "$name"
+
+	local -a gh_users=() keys=() groups=()
+	local shell_opt=""
+	while (($#)); do
+		case "$1" in
+			--github)
+				(($# >= 2)) || die "--github needs a value"
+				gh_users+=("$2")
+				shift
+				;;
+			--key)
+				(($# >= 2)) || die "--key needs a value"
+				keys+=("$2")
+				shift
+				;;
+			--shell)
+				(($# >= 2)) || die "--shell needs a value"
+				shell_opt="$2"
+				shift
+				;;
+			--admin) groups+=(sudo) ;;
+			--docker)
+				groups+=(docker)
+				echo "SECURITY: group 'docker' gives root on this host. Add only trusted users." >&2
+				;;
+			--virt)
+				groups+=(libvirt)
+				echo "SECURITY: group 'libvirt' can reach root through VMs. Add only trusted users." >&2
+				;;
+			*) die "add: unknown option: $1" ;;
+		esac
+		shift
+	done
+
+	local sh="" g
+	[[ -z "$shell_opt" ]] || sh="$(shell_path "$shell_opt")"
+	for g in "${groups[@]}"; do
+		getent group "$g" >/dev/null || die "group '$g' does not exist on this system"
+	done
+
+	# Collect all keys before any change, so a fetch error leaves no half user.
+	local -a all_keys=()
+	local k line
+	for k in "${keys[@]}"; do
+		valid_key "$k" || die "this does not look like a supported SSH public key: '$k'"
+		all_keys+=("$k")
+	done
+	for g in "${gh_users[@]}"; do
+		while IFS= read -r line; do
+			[[ -n "$line" ]] || continue
+			valid_key "$line" || die "GitHub user '$g' returned a key line that is not a supported SSH public key"
+			all_keys+=("$line")
+		done < <(fetch_github_keys "$g")
+	done
+
+	if id "$name" >/dev/null 2>&1; then
+		warn "user '$name' exists. Updating groups and keys$([[ -n "$sh" ]] && echo ', shell')."
+		ensure_regular_user "$name"
+		check_home "$name"
+		[[ -z "$sh" ]] || usermod -s "$sh" "$name"
+		for g in "${groups[@]}"; do
+			usermod -aG "$g" "$name"
+		done
+	else
+		local -a ua=(-m -s "${sh:-$(shell_path bash)}")
+		if ((${#groups[@]})); then
+			ua+=(-G "$(join_by , "${groups[@]}")")
+		fi
+		useradd "${ua[@]}" "$name"
+	fi
+
+	ensure_subids "$name"
+	enable_linger "$name"
+
+	local home
+	home="$(check_home "$name")"
+	sh="$(getent passwd "$name" | cut -d: -f7)"
+	if ((${#all_keys[@]})); then
+		# All writes run as the user, never as root: a symlink in the home
+		# directory cannot make root write to another file.
+		# shellcheck disable=SC2016
+		printf '%s\n' "${all_keys[@]}" | runuser -u "$name" -- bash -c '
+			set -euo pipefail
+			umask 077
+			d="$1/.ssh"
+			ak="$d/authorized_keys"
+			[[ ! -L "$d" ]] || { echo "$d is a symlink" >&2; exit 3; }
+			[[ -d "$d" ]] || mkdir -m 0700 -- "$d"
+			[[ -d "$d" && -O "$d" ]] || { echo "$d is not a directory owned by the user" >&2; exit 3; }
+			[[ ! -L "$ak" ]] || { echo "$ak is a symlink" >&2; exit 3; }
+			[[ ! -e "$ak" || (-f "$ak" && -O "$ak") ]] || { echo "$ak is not a regular file owned by the user" >&2; exit 3; }
+			chmod 0700 -- "$d"
+			touch -- "$ak"
+			chmod 0600 -- "$ak"
+			while IFS= read -r k; do
+				grep -qxF -- "$k" "$ak" || printf "%s\n" "$k" >>"$ak"
+			done
+		' _ "$home" || die "refusing to write $home/.ssh/authorized_keys (unsafe or not writable). Fix it by hand and run add again."
+		restorecon -R "$home/.ssh" >/dev/null 2>&1 || true
+	else
+		warn "no SSH keys given. The user cannot log in with ssh until keys are added."
+	fi
+
+	echo "User '$name' ready: home=$home shell=$sh groups=$(id -nG "$name" | tr ' ' ',') keys=${#all_keys[@]}"
+	echo "Next: log in as '$name' and run: mise run agentic:bootstrap"
+}
+
+cmd_remove() {
+	local name="${1:-}" keep=0
+	[[ -n "$name" ]] || die "remove: missing user name"
+	shift
+	while (($#)); do
+		case "$1" in
+			--keep-home) keep=1 ;;
+			*) die "remove: unknown option: $1" ;;
+		esac
+		shift
+	done
+	validate_name "$name"
+	ensure_regular_user "$name"
+
+	# terminate-user is async: stop linger first, then wait until all processes are gone.
+	disable_linger "$name"
+	loginctl terminate-user "$name" >/dev/null 2>&1 || true
+	local i
+	for ((i = 0; i < 10; i++)); do
+		pgrep -u "$name" >/dev/null 2>&1 || break
+		sleep 1
+	done
+	if pgrep -u "$name" >/dev/null 2>&1; then
+		warn "processes of '$name' still run after 10 s. Sending SIGKILL."
+		pkill -KILL -u "$name" || true
+		sleep 2
+		if pgrep -u "$name" >/dev/null 2>&1; then
+			die "processes of '$name' still run. User not removed."
+		fi
+	fi
+	if ((keep)); then
+		userdel "$name"
+	else
+		userdel -r "$name"
+	fi
+	echo "User '$name' removed$( ((keep)) && echo ' (home kept)')."
+}
+
+cmd_list() {
+	printf '%-16s %-12s %-6s %s\n' USER SHELL LINGER GROUPS
+	local name uid sh
+	while IFS=: read -r name _ uid _ _ _ sh; do
+		((uid >= 1000 && uid < 60000)) || continue
+		printf '%-16s %-12s %-6s %s\n' "$name" "$(shell_name "$sh")" \
+			"$(has_linger "$name" && echo yes || echo no)" \
+			"$(id -nG "$name" | tr ' ' ',')"
+	done < <(getent passwd)
+}
+
+cmd_set_shell() {
+	local name="${1:-}" sh="${2:-}"
+	[[ -n "$name" && -n "$sh" ]] || die "usage: agentic-user set-shell NAME SHELL"
+	validate_name "$name"
+	ensure_regular_user "$name"
+	usermod -s "$(shell_path "$sh")" "$name"
+	echo "Shell of '$name' is now $(shell_path "$sh")."
+}
+
+cmd="${1:-help}"
+shift || true
+case "$cmd" in
+	help | -h | --help)
+		usage
+		exit 0
+		;;
+esac
+[[ "$(id -u)" -eq 0 ]] || die "run as root (use sudo)"
+case "$cmd" in
+	add) cmd_add "$@" ;;
+	remove) cmd_remove "$@" ;;
+	list) cmd_list ;;
+	set-shell) cmd_set_shell "$@" ;;
+	*)
+		usage >&2
+		die "unknown command: $cmd"
+		;;
+esac
