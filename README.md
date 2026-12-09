@@ -56,7 +56,7 @@ Do these steps once, before the first CI build.
    (GitHub, Packages, `fedora-agentic`, Package settings, Change visibility).
    Hosts pull the image without a login.
 
-CI refuses to publish when `keys/cosign.pub` is missing.
+CI builds and tests the image without these. It does not publish until both `keys/cosign.pub` and the `SIGNING_SECRET` secret exist, and it shows a warning on the run.
 
 ### Install a new host
 
