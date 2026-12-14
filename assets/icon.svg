@@ -1,4 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#059669"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">FA</text>
+  <title>fedora-agentic</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14365f"/>
+      <stop offset="1" stop-color="#081526"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <!-- mesh: remote peers linked to this host -->
+  <g stroke="#3c6ea5" stroke-width="2" stroke-linecap="round">
+    <path d="M43 13 L54 20 L46 28 Z" fill="none"/>
+  </g>
+  <g fill="#7cc4f5">
+    <circle cx="43" cy="13" r="3.5"/>
+    <circle cx="54" cy="20" r="3.5"/>
+  </g>
+  <circle cx="46" cy="28" r="4" fill="#34d399"/>
+  <!-- agent prompt -->
+  <path d="M13 26 L25 36 L13 46" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="29" y="42" width="21" height="6" rx="2" fill="#34d399"/>
 </svg>

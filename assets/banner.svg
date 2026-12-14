@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400">
+  <title>fedora-agentic: always-on bare-metal hosts for agentic coding</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f2a4b"/>
+      <stop offset="1" stop-color="#050d18"/>
+    </linearGradient>
+    <linearGradient id="icon-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14365f"/>
+      <stop offset="1" stop-color="#081526"/>
+    </linearGradient>
+    <linearGradient id="chassis" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d3a5f"/>
+      <stop offset="1" stop-color="#11243d"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#3c6ea5" opacity="0.35"/>
+    </pattern>
+    <g id="client">
+      <rect x="-34" y="-24" width="68" height="44" rx="6" fill="#0b1b30" stroke="#7cc4f5" stroke-width="2.5"/>
+      <path d="M-20 -8 L-12 -1 L-20 6" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="-8" y="3" width="14" height="4" rx="1.5" fill="#34d399"/>
+      <path d="M-42 24 H42 L36 32 H-36 Z" fill="#7cc4f5"/>
+    </g>
+    <style>
+      .flow { stroke-dasharray: 6 10; animation: flow 1.6s linear infinite; }
+      .led { animation: blink 2.4s ease-in-out infinite; }
+      .led.b { animation-delay: 0.8s; }
+      .led.c { animation-delay: 1.6s; }
+      .cursor { animation: cursor 1.1s steps(1) infinite; }
+      @keyframes flow { to { stroke-dashoffset: -32; } }
+      @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+      @keyframes cursor { 50% { opacity: 0; } }
+      @media (prefers-reduced-motion: reduce) {
+        .flow, .led, .cursor { animation: none; }
+      }
+    </style>
+  </defs>
+
+  <rect width="1280" height="400" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="24" fill="url(#dots)"/>
+
+  <!-- left: identity -->
+  <g transform="translate(80 92) scale(1.5)">
+    <rect width="64" height="64" rx="14" fill="url(#icon-bg)" stroke="#3c6ea5" stroke-opacity="0.6"/>
+    <path d="M43 13 L54 20 L46 28 Z" fill="none" stroke="#3c6ea5" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="43" cy="13" r="3.5" fill="#7cc4f5"/>
+    <circle cx="54" cy="20" r="3.5" fill="#7cc4f5"/>
+    <circle cx="46" cy="28" r="4" fill="#34d399"/>
+    <path d="M13 26 L25 36 L13 46" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect class="cursor" x="29" y="42" width="21" height="6" rx="2" fill="#34d399"/>
+  </g>
+
+  <g font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'Red Hat Display', Roboto, sans-serif">
+    <text x="200" y="152" font-size="58" font-weight="700" fill="#ffffff" letter-spacing="-1">fedora-agentic</text>
+    <text x="82" y="232" font-size="26" font-weight="500" fill="#d6e6f7">Always-on bare-metal hosts for agentic coding</text>
+    <text x="82" y="268" font-size="19" fill="#8fb0d4">A bootc image on Fedora CoreOS. Reach it from anywhere over a mesh VPN.</text>
+  </g>
+
+  <!-- tags -->
+  <g font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="15" fill="#d6e6f7">
+    <rect x="82" y="300" width="84" height="32" rx="16" fill="#14365f" stroke="#3c6ea5"/>
+    <text x="124" y="321" text-anchor="middle">bootc</text>
+    <rect x="178" y="300" width="148" height="32" rx="16" fill="#14365f" stroke="#3c6ea5"/>
+    <text x="252" y="321" text-anchor="middle">ssh · T3 Code</text>
+    <rect x="338" y="300" width="188" height="32" rx="16" fill="#14365f" stroke="#3c6ea5"/>
+    <text x="432" y="321" text-anchor="middle">Tailscale · NetBird</text>
+    <rect x="538" y="300" width="148" height="32" rx="16" fill="#0f3b33" stroke="#34d399"/>
+    <text x="612" y="321" text-anchor="middle" fill="#a7f3d0">cosign signed</text>
+  </g>
+
+  <!-- right: mesh of remote clients around the host -->
+  <g fill="none" stroke-width="2.5" stroke-linecap="round">
+    <path d="M875 112 L1195 112 L1035 334 Z" stroke="#3c6ea5" stroke-opacity="0.45" stroke-linejoin="round"/>
+    <path class="flow" d="M875 112 L1035 205" stroke="#7cc4f5"/>
+    <path class="flow" d="M1195 112 L1035 205" stroke="#7cc4f5"/>
+    <path class="flow" d="M1035 334 L1035 205" stroke="#7cc4f5"/>
+  </g>
+
+  <use href="#client" x="875" y="104"/>
+  <use href="#client" x="1195" y="104"/>
+  <use href="#client" x="1035" y="326"/>
+
+  <!-- the bare-metal host -->
+  <circle cx="1035" cy="205" r="115" fill="url(#glow)"/>
+  <g transform="translate(969 157)">
+    <rect width="132" height="96" rx="10" fill="url(#chassis)" stroke="#7cc4f5" stroke-width="2.5"/>
+    <g fill="#0b1b30">
+      <rect x="12" y="12" width="108" height="20" rx="4"/>
+      <rect x="12" y="38" width="108" height="20" rx="4"/>
+      <rect x="12" y="64" width="108" height="20" rx="4"/>
+    </g>
+    <g stroke="#3c6ea5" stroke-width="2" stroke-linecap="round">
+      <path d="M22 22 H70 M22 48 H70 M22 74 H70"/>
+    </g>
+    <circle class="led" cx="106" cy="22" r="4.5" fill="#34d399"/>
+    <circle class="led b" cx="106" cy="48" r="4.5" fill="#34d399"/>
+    <circle class="led c" cx="106" cy="74" r="4.5" fill="#34d399"/>
+    <circle cx="92" cy="22" r="3" fill="#7cc4f5"/>
+    <circle cx="92" cy="48" r="3" fill="#7cc4f5"/>
+    <circle cx="92" cy="74" r="3" fill="#7cc4f5"/>
+  </g>
+</svg>
