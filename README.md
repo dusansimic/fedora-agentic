@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="fedora-agentic: always-on bare-metal hosts for agentic coding">
+  <img src="assets/banner.svg" alt="Fedora Agentic: always-on bare-metal hosts for agentic coding">
 </p>
 
 # fedora-agentic

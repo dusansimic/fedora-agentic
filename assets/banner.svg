@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400">
-  <title>fedora-agentic: always-on bare-metal hosts for agentic coding</title>
+  <title>Fedora Agentic: always-on bare-metal hosts for agentic coding</title>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0f2a4b"/>
@@ -56,7 +56,7 @@
   </g>
 
   <g font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'Red Hat Display', Roboto, sans-serif">
-    <text x="200" y="152" font-size="58" font-weight="700" fill="#ffffff" letter-spacing="-1">fedora-agentic</text>
+    <text x="200" y="152" font-size="58" font-weight="700" fill="#ffffff" letter-spacing="-1">Fedora Agentic</text>
     <text x="82" y="232" font-size="26" font-weight="500" fill="#d6e6f7">Always-on bare-metal hosts for agentic coding</text>
     <text x="82" y="268" font-size="19" fill="#8fb0d4">A bootc image on Fedora CoreOS. Reach it from anywhere over a mesh VPN.</text>
   </g>
