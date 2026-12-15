@@ -316,7 +316,7 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 | Task | Action |
 | --- | --- |
 | `build [tag]` | Build the image as `localhost/fedora-agentic:<dir-name>`. |
-| `lint` | shellcheck, shfmt, hadolint, actionlint, taplo. |
+| `lint` | shellcheck, shfmt, hadolint, jactionlint, taplo. |
 | `test:smoke [tag]` | Run `tests/container-smoke.sh` in the local image. |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
 | `butane` | Render `.state/<hostname>.ign`. |
