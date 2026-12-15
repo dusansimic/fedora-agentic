@@ -6,7 +6,7 @@ cosign = "3.1.6"
 "aqua:coreos/butane" = "0.29.0"
 shellcheck = "0.12.0"
 shfmt = "3.15.0"
-actionlint = "1.7.12"
+jactionlint = "2.7.2"
 hadolint = "2.16.1"
 taplo = "0.10.0"
 jq = "1.8.2"
@@ -52,7 +52,7 @@ _GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
 '''
 
 [tasks.lint]
-description = "shellcheck, shfmt, hadolint, actionlint, taplo"
+description = "shellcheck, shfmt, hadolint, jactionlint, taplo"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -62,7 +62,7 @@ if [[ -n "${sh[*]:-}" ]]; then
   shfmt -d -i 0 -ci "${sh[@]}"
 fi
 hadolint Containerfile
-if compgen -G ".github/workflows/*.y*ml" >/dev/null; then actionlint; fi
+if compgen -G ".github/workflows/*.y*ml" >/dev/null; then jactionlint; fi
 taplo check mise.toml
 '''
 
