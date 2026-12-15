@@ -23,12 +23,18 @@ permissions:
 
 jobs:
   build_push:
-    name: Build, test, push and sign
+    name: Build, test, push and sign (${{ matrix.channel }})
     runs-on: ubuntu-26.04
+    strategy:
+      # A broken Rawhide build (latest) must not stop the stable build.
+      fail-fast: false
+      matrix:
+        channel: [stable, latest]
     permissions:
       contents: read
       packages: write
     env:
+      CHANNEL: ${{ matrix.channel }}
       # Publish only outside pull requests and only from the default branch.
       PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
@@ -77,12 +83,15 @@ jobs:
           set -a
           source image.env
           set +a
+          # stable -> STABLE_VERSION, latest -> rawhide
+          base_tag="$(scripts/channel.sh "${CHANNEL}")"
           registry="ghcr.io/${OWNER,,}"
           registry="${registry,,}"
           name="${IMAGE_NAME,,}"
           {
             echo "base_image=${BASE_IMAGE}"
-            echo "base_tag=${BASE_TAG}"
+            echo "base_tag=${base_tag}"
+            echo "stable_version=${STABLE_VERSION}"
             echo "image=${registry}/${name}"
             echo "name=${name}"
             echo "date=$(date -u +%Y%m%d)"
@@ -108,13 +117,32 @@ jobs:
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --label "org.opencontainers.image.base.name=${BASE_IMAGE}:${BASE_TAG}" \
-            -t "${IMAGE}:stable" \
+            -t "${IMAGE}:${CHANNEL}" \
             .
+
+      - name: Read image version
+        id: version
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          STABLE_VERSION: ${{ steps.prep.outputs.stable_version }}
+        run: |
+          set -euo pipefail
+          version="$(podman run --rm --entrypoint /usr/bin/bash "${IMAGE}:${CHANNEL}" -c '. /etc/os-release; echo "${VERSION_ID}"')"
+          if [[ ! "${version}" =~ ^[0-9]+$ ]]; then
+            echo "::error::VERSION_ID '${version}' is not a number."
+            exit 1
+          fi
+          # The stable channel must match STABLE_VERSION in image.env.
+          if [[ "${CHANNEL}" == stable && "${version}" != "${STABLE_VERSION}" ]]; then
+            echo "::error::Stable image is Fedora ${version}, but STABLE_VERSION is ${STABLE_VERSION}."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Smoke tests
         env:
           IMAGE: ${{ steps.prep.outputs.image }}
-        run: tests/container-smoke.sh "${IMAGE}:stable"
+        run: tests/container-smoke.sh "${IMAGE}:${CHANNEL}"
 
       - name: Login to GitHub Container Registry
         if: env.PUBLISH == 'true' && steps.signing.outputs.ready == 'true'
@@ -132,8 +160,9 @@ jobs:
           SHORT_SHA: ${{ steps.prep.outputs.short_sha }}
         run: |
           set -euo pipefail
-          # Only the unique sha tag is pushed now. The stable tags move after signing.
-          podman push --digestfile="${RUNNER_TEMP}/digest" "${IMAGE}:stable" "docker://${IMAGE}:sha-${SHORT_SHA}"
+          # Only the unique sha tag is pushed now. The channel tags move after signing.
+          # The channel is in the tag, so the matrix jobs do not overwrite each other.
+          podman push --digestfile="${RUNNER_TEMP}/digest" "${IMAGE}:${CHANNEL}" "docker://${IMAGE}:sha-${SHORT_SHA}-${CHANNEL}"
           echo "digest=$(<"${RUNNER_TEMP}/digest")" >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
@@ -171,9 +200,16 @@ jobs:
           IMAGE: ${{ steps.prep.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
           DATE: ${{ steps.prep.outputs.date }}
+          VERSION: ${{ steps.version.outputs.version }}
+          STABLE_VERSION: ${{ steps.prep.outputs.stable_version }}
         run: |
           set -euo pipefail
+          tags=("${CHANNEL}-${DATE}" "${CHANNEL}")
+          # Version tag. If latest has the same version as stable, only stable gets it.
+          if [[ "${CHANNEL}" == stable || "${VERSION}" != "${STABLE_VERSION}" ]]; then
+            tags+=("${VERSION}")
+          fi
           # Copy the signed digest to the tags. The signature is bound to the digest.
-          for tag in "stable-${DATE}" stable; do
+          for tag in "${tags[@]}"; do
             skopeo copy --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${IMAGE}:${tag}"
           done
