@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Anaconda checks the image signature, but records the image as unverified.
+# Switch to the same reference with signature enforcement. This fixes the
+# record in a staged deployment. It applies at the next normal reboot.
+# This script never reboots. It is safe to run many times.
+# POLICY overrides the policy path (for tests).
+set -euo pipefail
+
+policy="${POLICY:-/etc/containers/policy.json}"
+
+log() {
+	echo "enforce-signature: $*"
+}
+
+status="$(bootc status --format json)"
+
+# Fields of one image record: image, transport, signature.
+booted="$(jq -c '.status.booted.image.image // empty' <<<"$status")"
+if [[ -z "$booted" ]]; then
+	log "no booted container image"
+	exit 0
+fi
+image="$(jq -r '.image' <<<"$booted")"
+transport="$(jq -r '.transport' <<<"$booted")"
+if [[ "$transport" != registry ]]; then
+	log "transport is '$transport', not registry"
+	exit 0
+fi
+if [[ "$(jq -r '.signature // empty' <<<"$booted")" != "" ]]; then
+	log "booted image is already verified"
+	exit 0
+fi
+staged="$(jq -c '.status.staged.image.image // empty' <<<"$status")"
+if [[ -n "$staged" ]]; then
+	# The admin chose another image. Do not replace this choice.
+	if [[ "$(jq -r '.image' <<<"$staged")" != "$image" ]]; then
+		log "another image is staged, nothing to do"
+		exit 0
+	fi
+	if [[ "$(jq -r '.signature // empty' <<<"$staged")" != "" ]]; then
+		log "staged image is already verified"
+		exit 0
+	fi
+fi
+
+# Repository: strip @digest, then :tag. A registry port stays.
+repo="${image%%@*}"
+last="${repo##*/}"
+repo="${repo%"$last"}${last%%:*}"
+
+if [[ ! -f "$policy" ]] ||
+	[[ "$(jq -r --arg r "$repo" '.transports.docker[$r][0].type // empty' "$policy")" != sigstoreSigned ]]; then
+	log "no signature policy for $repo"
+	exit 0
+fi
+
+log "enforcing signature policy for $image"
+bootc switch --enforce-container-sigpolicy "$image"

@@ -36,4 +36,39 @@ for unit in tailscaled netbird netavark-firewalld-reload; do
 	[[ "$state" == enabled ]]
 done
 
+# is-enabled exits non-zero for a disabled unit: do not let set -e stop here.
+state="$(systemctl is-enabled avahi-daemon.service 2>&1 || true)"
+echo "avahi-daemon: $state"
+[[ "$state" == disabled || "$state" == masked ]]
+
+target="$(systemctl get-default)"
+echo "default target: $target"
+[[ "$target" == multi-user.target ]]
+
+state="$(systemctl is-enabled firewalld.service)"
+echo "firewalld: $state"
+[[ "$state" == enabled ]]
+
+# mdns must not be in the public zone.
+services="$(firewall-offline-cmd --zone=public --list-services)"
+echo "public zone services: $services"
+if grep -qw mdns <<<"$services"; then
+	echo "FAIL: mdns is open in zone public" >&2
+	exit 1
+fi
+
+# zswap is on, and no zram generator configuration exists.
+[[ -f /usr/lib/tmpfiles.d/fedora-agentic-zswap.conf ]]
+grep -q 'zswap/parameters/enabled.* Y$' /usr/lib/tmpfiles.d/fedora-agentic-zswap.conf
+for f in /etc/systemd/zram-generator.conf /usr/lib/systemd/zram-generator.conf; do
+	if [[ -e "$f" ]]; then
+		echo "FAIL: $f exists" >&2
+		exit 1
+	fi
+done
+
+dropin=/usr/lib/systemd/system/tailscaled.service.d/10-no-self-update.conf
+[[ -f "$dropin" ]]
+grep -q -- '--auto-update=false' "$dropin"
+
 echo "base smoke OK"

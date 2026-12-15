@@ -29,6 +29,6 @@ zone="$(firewall-offline-cmd --zone=trusted --list-interfaces)"
 echo "trusted interfaces: $zone"
 grep -qw tailscale0 <<<"$zone"
 grep -qw wt0 <<<"$zone"
-[[ "$(firewall-offline-cmd --get-default-zone)" == FedoraServer ]]
+[[ "$(firewall-offline-cmd --get-default-zone)" == public ]]
 
 echo "vpn smoke OK"

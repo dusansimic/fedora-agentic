@@ -1,6 +1,6 @@
 # check=skip=InvalidDefaultArgInFrom
-ARG BASE_IMAGE=ghcr.io/ublue-os/ucore-minimal
-ARG BASE_TAG=stable
+ARG BASE_IMAGE=quay.io/fedora/fedora-bootc
+ARG BASE_TAG=45
 
 # Build context. Only these directories enter the build.
 # keys/ holds cosign.pub (optional; the directory always exists via .gitkeep).

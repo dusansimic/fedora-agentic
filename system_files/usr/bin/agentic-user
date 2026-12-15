@@ -18,7 +18,7 @@ Options of add:
   --github USER           Add the SSH keys of github.com/USER (repeatable)
   --key "PUBKEY"          Add one SSH public key (repeatable)
   --shell bash|zsh|fish   Login shell (default: bash; an existing user keeps its shell)
-  --admin                 Add to group sudo (passwordless sudo)
+  --admin                 Add to group wheel (passwordless sudo)
   --docker                Add to group docker (SECURITY: root-equivalent)
   --virt                  Add to group libvirt (SECURITY: root-equivalent)
 
@@ -152,7 +152,7 @@ cmd_add() {
 				shell_opt="$2"
 				shift
 				;;
-			--admin) groups+=(sudo) ;;
+			--admin) groups+=(wheel) ;;
 			--docker)
 				groups+=(docker)
 				echo "SECURITY: group 'docker' gives root on this host. Add only trusted users." >&2

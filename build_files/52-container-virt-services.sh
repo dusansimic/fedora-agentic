@@ -2,7 +2,7 @@
 # P6: Docker and libvirt units.
 set -euo pipefail
 
-# uCore disables docker.socket in its post-install script. Enable it again.
+# Enable explicitly. Do not rely on distro presets.
 systemctl enable docker.socket docker.service containerd.service
 
 # Docker owns /var/run/docker.sock. Keep the system podman socket off.

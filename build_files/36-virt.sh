@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P6: headless KVM/libvirt stack (D13). Based on uCore install-ucore-hci.sh.
+# P6: headless KVM/libvirt stack (D13).
 # Weak deps off: they add audio, GPU and display QEMU modules (headless server).
 set -euo pipefail
 

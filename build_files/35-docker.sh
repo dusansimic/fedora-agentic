@@ -5,7 +5,8 @@ set -euo pipefail
 echo "Installed before removal:"
 rpm -qa | grep -Ei 'moby|docker|containerd' | sort || true
 
-# Names from ucore-minimal. Podman keeps crun, runc and conmon.
+# Fedora has no moby packages. Remove them if a base adds them. Podman keeps
+# crun, runc and conmon.
 old=(moby-engine docker-cli docker-buildx docker-compose docker-compose-switch containerd moby-filesystem)
 present=()
 for p in "${old[@]}"; do
@@ -15,14 +16,24 @@ if ((${#present[@]})); then
 	dnf5 -y remove "${present[@]}"
 fi
 
-# The docker.com repo can lag a new Fedora release. Fall back to the previous one.
+# The docker.com repo can lag a new Fedora release. Fall back to an older one
+# (at most two releases back: Rawhide can be two ahead of the last release).
 releasever="$(rpm -E %fedora)"
 repo_opts=()
-url="https://download.docker.com/linux/fedora/${releasever}/x86_64/stable/repodata/repomd.xml"
-if ! curl -fsSI "$url" >/dev/null; then
-	fallback=$((releasever - 1))
-	echo "::warning::docker.com has no Fedora ${releasever} repo. Using Fedora ${fallback}."
-	repo_opts=(--setopt="docker-ce-stable.baseurl=https://download.docker.com/linux/fedora/${fallback}/\$basearch/stable")
+found=""
+for v in "$releasever" $((releasever - 1)) $((releasever - 2)); do
+	if curl -fsSI --retry 3 "https://download.docker.com/linux/fedora/$v/x86_64/stable/repodata/repomd.xml" >/dev/null; then
+		found="$v"
+		break
+	fi
+done
+[[ -n "$found" ]] || {
+	echo "docker.com has no repo for Fedora $releasever or the two releases before it" >&2
+	exit 1
+}
+if [[ "$found" != "$releasever" ]]; then
+	echo "::warning::docker.com has no Fedora ${releasever} repo. Using Fedora ${found}."
+	repo_opts=(--setopt="docker-ce-stable.baseurl=https://download.docker.com/linux/fedora/${found}/\$basearch/stable")
 fi
 
 dnf5 -y --enable-repo=docker-ce-stable "${repo_opts[@]}" install \
