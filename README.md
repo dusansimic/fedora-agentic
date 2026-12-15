@@ -7,21 +7,22 @@
 ## What it is
 
 fedora-agentic is a custom Fedora bootc image.
-It builds on `ghcr.io/ublue-os/ucore-minimal:stable`.
+It builds on `quay.io/fedora/fedora-bootc`.
 It targets a headless, always-on server.
 Users connect over SSH or T3 Code and run coding agents there.
-The image is `ghcr.io/dusansimic/fedora-agentic:stable`.
-A CI job rebuilds it every day and signs it with cosign.
+CI builds two channels, `stable` and `latest`. See [Channels and tags](#channels-and-tags).
+A CI job rebuilds both channels every day and signs them with cosign.
+You install a host with the Fedora netinst ISO and a Kickstart file.
 
 ### What is in the image
 
 | Component | Source | Notes |
 | --- | --- | --- |
-| tmux | base | Keeps agents running after you disconnect. |
-| Tailscale | base | `tailscaled` is enabled. |
+| tmux, rsync | RPM (Fedora) | tmux keeps agents running after you disconnect. |
+| Tailscale | static tgz from pkgs.tailscale.com | The build checks the Tailscale signature. The daily image build brings the newest version. Self-update is off. `tailscaled` is enabled. |
 | NetBird | RPM (netbird repo) | RPM scripts are off. The image has its own `netbird.service`. |
 | mise | RPM (COPR `jdxcode/mise`) | COPR is disabled after install. |
-| Docker CE, buildx, compose, rootless extras | RPM (docker.com repo) | Replaces the Fedora moby packages. `docker.socket` is on. Podman stays. |
+| Docker CE, buildx, compose, rootless extras | RPM (docker.com repo) | `docker.socket` is on. Podman stays. |
 | KVM, QEMU, libvirt, virt-install, swtpm, OVMF | RPM (Fedora) | Headless build (no weak dependencies). Modular `virt*d` sockets are on. |
 | toolbox, distrobox | RPM (Fedora) | |
 | bash, fish, zsh | base and RPM | fish and zsh are listed in `/etc/shells`. |
@@ -30,19 +31,45 @@ A CI job rebuilds it every day and signs it with cosign.
 | node (lts), uv, claude, codex | mise, system scope | In `/usr/share/mise/installs`. |
 | gh, glab, fj (Forgejo), tea (Gitea) | mise, system scope | `tea` is pinned (0.16.0). The others use `latest`. |
 
+The image has no ZFS and no Cockpit.
+
 Other settings in the image:
 
+- The default target is `multi-user.target` (no graphical session).
 - sshd allows keys only and no root login (`PermitRootLogin no`, `PasswordAuthentication no`).
-  The base uCore drop-in still allows passwords from loopback.
 - sshd sets `BASH_ENV`, so non-interactive SSH commands find the mise tools.
 - `DISABLE_AUTOUPDATER=1` stops claude from updating itself into read-only `/usr`.
 - Docker uses `ip-forward-no-drop` so libvirt networks keep working.
 - Docker uses the journald log driver.
 - inotify limits are high for file watchers (`60-fedora-agentic.conf`).
-- `tailscale0` and `wt0` are in the firewalld `trusted` zone.
-- Cockpit and zincati stay disabled. `podman.socket` (system) is disabled because Docker owns the socket.
+- Avahi (mDNS) is off. firewalld is on. See [Firewall](#firewall).
+- `podman.socket` (system) is disabled because Docker owns the socket.
+
+### Channels and tags
+
+The image has two channels.
+
+| Channel | Base image | Tags | What moves it to a new Fedora |
+| --- | --- | --- | --- |
+| `stable` | `fedora-bootc:<STABLE_VERSION>` (now 45) | `stable`, `45`, `stable-YYYYMMDD` | You change `STABLE_VERSION` in `image.env` (one-line pull request). |
+| `latest` | `fedora-bootc:rawhide` (now 46) | `latest`, `46`, `latest-YYYYMMDD` | Fedora. It is automatic. |
+
+Each build also pushes a unique tag `sha-<short sha>-<channel>`.
+
+- `stable` moves to a new Fedora release only when `STABLE_VERSION` changes.
+- `latest` is Fedora Rawhide. **Rawhide can break at any time.** Use `latest` only on hosts where this is acceptable.
+  `sudo bootc rollback` returns to the previous image.
+- Our `latest` is not the same as `fedora-bootc:latest`. The base `latest` is the newest released Fedora.
+- A version tag gets no more updates after `STABLE_VERSION` moves on. The tag `45` stays in the registry, but it is frozen.
+- If `latest` and `stable` have the same version number, only `stable` gets the version tag.
+- When Fedora branches a new release (about two months before the release), Rawhide gets the next number.
+  The `latest` channel then moves to this new number by itself.
 
 ## Install
+
+The install uses the standard Fedora netinst ISO and a Kickstart file.
+Anaconda (the Fedora installer) installs the image in one boot.
+Our own ISO is future work ([issue #2](https://github.com/dusansimic/fedora-agentic/issues/2)).
 
 ### Prerequisites (maintainer, one time)
 
@@ -59,58 +86,73 @@ Do these steps once, before the first CI build.
    Hosts pull the image without a login.
 
 CI builds and tests the image without these. It does not publish until both `keys/cosign.pub` and the `SIGNING_SECRET` secret exist, and it shows a warning on the run.
+The Kickstart file checks the image signature by default (`SIGNED=1`). It needs `keys/cosign.pub`.
 
 ### Install a new host
 
-1. Render an Ignition file on your workstation:
+**WARNING: the install erases the target disk completely.**
+
+1. Render a Kickstart file on your workstation:
 
    ```sh
-   SSH_KEY_FILE=~/.ssh/id_ed25519.pub BUTANE_HOSTNAME=agent1 mise run butane
+   SSH_KEY_FILE=~/.ssh/id_ed25519.pub INSTALL_HOSTNAME=agent1 DISK=nvme0n1 mise run kickstart
    ```
 
-   The file goes to `.state/agent1.ign` (mode 0600).
+   The file goes to `.state/agent1.ks` (mode 0600).
    It can hold secrets, so do not share it.
-   Variables include `SSH_KEYS`, `SSH_KEY_FILE`, `PASSWORD_HASH`, `IMAGE_REF`,
-   `SIGNED`, and the VPN keys.
-   See [butane/README.md](butane/README.md) for the full list.
-2. Boot the target machine from the Fedora CoreOS live ISO.
-3. Copy the `.ign` file to the live system. Then install:
-
-   ```sh
-   sudo coreos-installer install /dev/X --ignition-file agent1.ign
-   ```
-
-4. Reboot into the installed system.
-5. Wait. The host reboots two times by itself:
-   first it rebases to the image without signature check,
-   then it rebases again with signature check.
-6. Log in as `core` and check the result:
+   `DISK` is required. Other disks stay untouched.
+   Variables include `SSH_KEYS`, `SSH_KEY_FILE`, `PASSWORD_HASH`, `ADMIN_USER`, `SWAP_SIZE`,
+   `IMAGE_REF`, `SIGNED`, and the VPN keys.
+   See [kickstart/README.md](kickstart/README.md) for the full list.
+2. Boot the target machine from the Fedora netinst ISO.
+3. Give the file to Anaconda: a USB stick with the label `OEMDRV` and the file name `ks.cfg`,
+   or the boot option `inst.ks=`. See [kickstart/README.md](kickstart/README.md).
+4. Wait. Anaconda checks the image signature, installs the image, and reboots.
+5. Log in as the admin user (`alice` by default) and check the result:
 
    ```sh
    bootc status
    ```
 
    The booted image must be `ghcr.io/dusansimic/fedora-agentic:stable`.
-   For a signed image, the image reference starts with `ostree-image-signed:`.
 
-### Switch an existing uCore or bootc host
+To install the Rawhide channel, set `IMAGE_REF=ghcr.io/dusansimic/fedora-agentic:latest`.
 
-Use `bootc switch`:
+### Partition layout
 
-```sh
-sudo bootc switch ghcr.io/dusansimic/fedora-agentic:stable
-sudo systemctl reboot
-```
+The Kickstart file sets the layout. The image does not.
 
-The first switch cannot check signatures. The old host has no policy for our key.
-After the reboot, the image brings `/etc/containers/policy.json` with the key.
-Then switch again with signature check:
+| Partition | File system | Size |
+| --- | --- | --- |
+| Boot partitions (`reqpart --add-boot`) | set by Anaconda | set by Anaconda |
+| swap | swap | `SWAP_SIZE` MiB (default 16384 = 16 GiB). `0` means no swap partition. |
+| `/` | ext4 | the rest of the disk |
 
-```sh
-sudo bootc switch --enforce-container-sigpolicy ghcr.io/dusansimic/fedora-agentic:stable
-```
+### Swap
+
+The default swap is a 16 GiB partition. Set another size with `SWAP_SIZE` (in MiB).
+The image enables zswap and has no zram.
+Disk swap lets the kernel move memory that nobody uses, for example from idle agents, out of RAM.
+zswap compresses these pages in RAM first and moves the oldest ones to disk.
+zram and disk swap together are a bad mix: zram fills with old pages, and active pages go to the slow disk.
+The value 16 GiB is a starting value, not a measured one.
+Without a swap partition, zswap has no effect.
+
+### First boot: signature record
+
+Anaconda checks the image signature, but `bootc` records the image as unverified.
+At first boot, the unit `fedora-agentic-enforce-signature` runs `bootc switch --enforce-container-sigpolicy`
+with the booted reference. It runs only if the signature policy has an entry for the image repository.
+The image contains this entry for `ghcr.io/dusansimic/fedora-agentic`.
+It does not reboot. The record changes at the next normal reboot.
 
 ## Administration
+
+### Admin user
+
+The Kickstart file creates one admin user, `alice` by default (`ADMIN_USER`).
+The user is in group `wheel`. Group `wheel` has passwordless `sudo` (`NOPASSWD`).
+**The admin has root on the host.** The root account is locked.
 
 ### Users: `agentic-user`
 
@@ -130,14 +172,14 @@ Options of `add`:
 | `--github USER` | Add the SSH keys of `github.com/USER`. You can repeat it. |
 | `--key "PUBKEY"` | Add one SSH public key. You can repeat it. |
 | `--shell bash\|zsh\|fish` | Login shell. Default: bash. |
-| `--admin` | Add the user to group `sudo` (passwordless sudo). |
+| `--admin` | Add the user to group `wheel` (passwordless sudo, root access). |
 | `--docker` | Add the user to group `docker`. |
 | `--virt` | Add the user to group `libvirt`. |
 
 Example:
 
 ```sh
-sudo agentic-user add alice --github alice-gh --shell fish --docker
+sudo agentic-user add erin --github erin-gh --shell fish --docker
 ```
 
 The command also sets subuid and subgid for rootless Podman.
@@ -145,6 +187,7 @@ It enables linger, so user services and tmux sessions run after logout.
 
 > **SECURITY.** Group `docker` gives root on the host.
 > Group `libvirt` can reach root through VMs.
+> Group `wheel` gives root.
 > Add only trusted users to these groups.
 > Rootless Docker (`--rootless-docker` in bootstrap) is the safer option.
 
@@ -153,7 +196,7 @@ It enables linger, so user services and tmux sessions run after logout.
 The service `fedora-agentic-vpn-join` joins Tailscale and NetBird at boot.
 It starts only if a file exists in `/etc/fedora-agentic/secrets/`.
 The service deletes a key file after a successful join.
-If a join fails, the service keeps the file and retries every 30 seconds.
+If a join fails, the service keeps the file and retries every 30 seconds, at most 5 times per hour.
 
 | File | Content |
 | --- | --- |
@@ -162,7 +205,7 @@ If a join fails, the service keeps the file and retries every 30 seconds.
 | `netbird.setupkey` | NetBird setup key. |
 | `netbird.management-url` | Optional NetBird management URL (self-hosted). |
 
-Butane writes these files for you (`TAILSCALE_AUTHKEY`, `NETBIRD_SETUPKEY`, ...).
+The Kickstart file writes these files for you (`TAILSCALE_AUTHKEY`, `NETBIRD_SETUPKEY`, ...).
 You can also create them by hand with mode 0600 and owner root.
 Then run `sudo systemctl restart fedora-agentic-vpn-join`.
 Check the log with `journalctl -u fedora-agentic-vpn-join`.
@@ -171,8 +214,11 @@ To join by hand:
 
 ```sh
 sudo tailscale up
+sudo tailscale set --auto-update=false
 sudo netbird up
 ```
+
+`tailscale up` resets the self-update setting. The second command turns self-update off again.
 
 ### NetBird and Tailscale address overlap
 
@@ -185,18 +231,31 @@ Use one of these fixes:
 
 ### Firewall
 
+firewalld is on. The default zone is `public`. It allows `ssh` and `dhcpv6-client`.
+The image removes `mdns` from this zone.
 The interfaces `tailscale0` and `wt0` are in the firewalld `trusted` zone.
-All ports are open on the VPN. Other interfaces use the default zone of the base image.
+All ports are open on the VPN.
 
 ### Updates and rollback
 
-- The base image (uCore) stages updates by itself with `rpm-ostreed-automatic`.
-  Check the timer with `systemctl status rpm-ostreed-automatic.timer`.
+- The service `bootc-fetch-apply-updates` only stages updates (`bootc upgrade`, no `--apply`).
+  The host never reboots by itself.
 - A staged update does not apply by itself. Reboot to apply it: `sudo systemctl reboot`.
+  You choose the time.
+- To fetch an update by hand: `sudo bootc upgrade`.
 - CI builds a new image every day at 10:05 UTC.
+  The daily build also brings the newest Tailscale version. Tailscale does not update itself.
 - To go back to the previous image: `sudo bootc rollback`. Then reboot.
+  The update timer stages the newest image again after some hours.
+  To stay on the old image, pin a dated tag (next item), or stop the timer:
+  `sudo systemctl disable --now bootc-fetch-apply-updates.timer`.
 - To pin a version, switch to a dated tag:
-  `sudo bootc switch ghcr.io/dusansimic/fedora-agentic:stable-YYYYMMDD`.
+  `sudo bootc switch --enforce-container-sigpolicy ghcr.io/dusansimic/fedora-agentic:stable-YYYYMMDD`.
+- To change the channel, switch to the other tag. Then reboot:
+
+  ```sh
+  sudo bootc switch --enforce-container-sigpolicy ghcr.io/dusansimic/fedora-agentic:latest
+  ```
 
 ## For users
 
@@ -298,14 +357,14 @@ This is optional. The shims already work in non-interactive SSH.
 
 ```text
 Containerfile          image definition (build.sh runs in one RUN step)
-image.env              image name, registry, base image and tag
+image.env              image name, registry, base image, STABLE_VERSION
 mise.toml              dev tools and tasks
 build_files/NN-*.sh    build steps, run in order. 99-cleanup.sh runs last
 system_files/          copied to / in the image
 keys/cosign.pub        public signing key (maintainer adds it)
-butane/                Ignition templates and README
-scripts/               ports.sh, render-butane.sh, vm.sh
-tests/                 container-smoke.sh + smoke.d/, vm-acceptance.sh
+kickstart/             Kickstart template and README
+scripts/               channel.sh, ports.sh, render-kickstart.sh, vm.sh
+tests/                 container-smoke.sh + smoke.d/, kickstart-render.sh, vm-acceptance.sh
 .github/workflows/     CI build, test, push, sign
 ```
 
@@ -315,24 +374,38 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 
 | Task | Action |
 | --- | --- |
-| `build [tag]` | Build the image as `localhost/fedora-agentic:<dir-name>`. |
-| `lint` | shellcheck, shfmt, hadolint, actionlint, taplo. |
-| `test:smoke [tag]` | Run `tests/container-smoke.sh` in the local image. |
+| `build [tag] [--channel stable\|latest]` | Build the image as `localhost/fedora-agentic:<dir-name>` (`<dir-name>-latest` for `latest`). |
+| `lint` | shellcheck, shfmt, hadolint, actionlint, taplo, and the Kickstart render test with `ksvalidator`. |
+| `test:smoke [tag] [--channel stable\|latest]` | Run `tests/container-smoke.sh` in the local image. |
+| `test:kickstart` | Test `scripts/render-kickstart.sh` (no root, no network). |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
-| `butane` | Render `.state/<hostname>.ign`. |
-| `vm:registry [tag]` | Start a local registry (rootless Podman). Push the local image to it. |
-| `vm:up [tag]` | Boot a Fedora CoreOS VM. It rebases to the image in the local registry. |
-| `vm:ssh` | SSH into the VM as `core` with a throwaway key. |
+| `kickstart` | Render `.state/<hostname>.ks`. See [kickstart/README.md](kickstart/README.md). |
+| `vm:registry [tag] [--channel stable\|latest]` | Start a local registry (rootless Podman). Push the local image to it and sign it with a throwaway key. |
+| `vm:up [tag] [--channel stable\|latest]` | Install a VM from the Fedora 45 installer with Kickstart (unattended). Then boot it. |
+| `vm:refuse [tag] [--channel stable\|latest]` | Try to install an unsigned image. The installer must refuse it. Uses its own disk files. |
+| `vm:ssh` | SSH into the VM as `alice` with a throwaway key. |
 | `vm:test` | Run `tests/vm-acceptance.sh` against the VM. |
-| `vm:down [--purge]` | Stop the VM and registry. `--purge` removes the VM state. |
+| `vm:down [--purge]` | Stop the VM and registry. `--purge` removes the VM state. It keeps the installer cache. |
 
-A full local check:
+### VM test
+
+The VM test installs the image the same way as a real host.
+It uses the real Kickstart file with `SIGNED=1`, so it tests the signed install too.
 
 ```sh
 mise run build && mise run test:smoke
 mise run vm:registry && mise run vm:up && mise run vm:test
 mise run vm:down
 ```
+
+- Add `--channel latest` to `build`, `test:smoke`, `vm:registry` and `vm:up` to test the Rawhide channel.
+  The Fedora 45 installer also installs the Rawhide image.
+- `vm:refuse` proves that the installer refuses an unsigned image. Run it after `vm:registry`, before `vm:up`.
+- `vm:registry` signs the image with a throwaway key in `.state/vm/`. Nothing is committed.
+- `vm:up` downloads the installer files once. They are 1.2 GB in `.state/installer/`.
+  `vm:down --purge` keeps this cache.
+- The VM uses these ports from `.state/ports.env`:
+  `REGISTRY_PORT` (base), `VM_SSH_PORT` (base + 1) and `HTTP_PORT` (base + 2).
 
 ### Add a package
 
@@ -353,7 +426,18 @@ Note: `99-cleanup.sh` empties `/var`. Create needed directories with `tmpfiles.d
 3. Add a check to `tests/smoke.d/20-mise.sh`.
 4. Build and test.
 
-Tools go to `/usr/share/mise/installs`. Never use `/usr/local` (it is `/var` on bootc).
+Tools go to `/usr/share/mise/installs`. Do not use `/usr/local` on a host: it is read-only there.
+
+### New Fedora release
+
+When Fedora releases a new version (for example 46), move `stable` to it:
+
+1. Change `STABLE_VERSION` in `image.env`.
+2. Run `mise run build` and `mise run test:smoke`.
+3. Run the VM test (`vm:registry`, `vm:up`, `vm:test`).
+4. Merge the pull request. CI checks that the stable image has this version.
+
+The old version tag stays in the registry and gets no more updates.
 
 ### Worktrees and CPU use
 
@@ -369,23 +453,31 @@ File: `.github/workflows/build.yml`.
 
 - Triggers: pull request to `main`, push to `main` (README changes are ignored),
   daily at 10:05 UTC, and manual run.
-- Every run does lint, build and smoke tests.
+- A matrix builds the two channels, `stable` and `latest`, in separate jobs.
+  A failed `latest` job (Rawhide) does not stop `stable`.
+- Every run does lint, build, a check of the image version, and smoke tests.
+  The version comes from `VERSION_ID` in the image. For `stable`, it must be `STABLE_VERSION`.
 - Only runs on `main` outside pull requests publish and sign.
-- Tags: `stable`, `stable-YYYYMMDD`, `sha-<short>`.
-- The job signs the image digest with `SIGNING_SECRET` (old bundle format, because
-  containers/image and rpm-ostree cannot read the new one yet).
-  Then it verifies the signature with `keys/cosign.pub`.
+  They publish only when both `keys/cosign.pub` and `SIGNING_SECRET` exist.
+- First the job pushes the tag `sha-<short>-<channel>`. It signs the image digest
+  with `SIGNING_SECRET` (old bundle format, because containers/image and rpm-ostree
+  cannot read the new one yet). It verifies the signature with `keys/cosign.pub`.
+  Then it moves the tags `<channel>-YYYYMMDD`, `<version>` and `<channel>` to this digest.
+  See [Channels and tags](#channels-and-tags).
 
 ## Known limits
 
-- The signed rebase stage (stage 2) is not tested locally. The local VM test uses an
-  insecure test registry with `SIGNED=0`.
-- Real VPN joins and T3 Code are not covered by automated tests. Test them by hand.
+- Real hardware, real VPN logins and T3 Code are not covered by automated tests. Test them by hand.
+  The VM tests use one virtual UEFI machine.
+- The image is for x86_64 only. The Tailscale download and the Docker repo URL use x86_64.
+- Rawhide (`latest`) can break at any time.
 - The docker.com repo can lag a new Fedora release.
-  `35-docker.sh` then falls back to the repo of the previous release and prints a warning.
+  `35-docker.sh` then falls back to the repo of an older release (at most two back) and prints a warning.
 - System mise tools update only with the image (daily CI build).
   Users can install newer versions with `mise use -g`.
-- The `--admin` user has no password. Group `sudo` has a `NOPASSWD` rule (from uCore/FCOS),
+- The daily build takes the newest Tailscale version without review.
+  The smoke tests run before publish. If Tailscale changes its root keys, the build stops.
+- The admin user has no password by default. Group `wheel` has a `NOPASSWD` rule,
   so `sudo` works without one.
 - Docker publishes ports (`-p 8080:80`) on 127.0.0.1 by default, because Docker ports bypass
   firewalld. Publish to a VPN or public address on purpose: `-p 0.0.0.0:8080:80` or `-p <vpn-ip>:8080:80`.

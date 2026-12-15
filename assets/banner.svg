@@ -58,7 +58,7 @@
   <g font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'Red Hat Display', Roboto, sans-serif">
     <text x="200" y="152" font-size="58" font-weight="700" fill="#ffffff" letter-spacing="-1">Fedora Agentic</text>
     <text x="82" y="232" font-size="26" font-weight="500" fill="#d6e6f7">Always-on bare-metal hosts for agentic coding</text>
-    <text x="82" y="268" font-size="19" fill="#8fb0d4">A bootc image on Fedora CoreOS. Reach it from anywhere over a mesh VPN.</text>
+    <text x="82" y="268" font-size="19" fill="#8fb0d4">A bootc image on Fedora. Reach it from anywhere over a mesh VPN.</text>
   </g>
 
   <!-- tags -->
