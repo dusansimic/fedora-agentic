@@ -375,7 +375,7 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 | Task | Action |
 | --- | --- |
 | `build [tag] [--channel stable\|latest]` | Build the image as `localhost/fedora-agentic:<dir-name>` (`<dir-name>-latest` for `latest`). |
-| `lint` | shellcheck, shfmt, hadolint, actionlint, taplo, and the Kickstart render test with `ksvalidator`. |
+| `lint` | shellcheck, shfmt, hadolint, jactionlint, taplo, and the Kickstart render test with `ksvalidator`. |
 | `test:smoke [tag] [--channel stable\|latest]` | Run `tests/container-smoke.sh` in the local image. |
 | `test:kickstart` | Test `scripts/render-kickstart.sh` (no root, no network). |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
