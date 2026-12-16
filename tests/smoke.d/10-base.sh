@@ -36,6 +36,21 @@ for unit in tailscaled netbird netavark-firewalld-reload; do
 	[[ "$state" == enabled ]]
 done
 
+for cmd in which rg fd patch xxd yq sqlite3 zip wget tree bc pdftotext htop vim magick buildah; do
+	command -v "$cmd" >/dev/null || {
+		echo "FAIL: command missing: $cmd" >&2
+		exit 1
+	}
+done
+
+state="$(systemctl is-enabled fwupd-refresh.timer)"
+echo "fwupd-refresh.timer: $state"
+[[ "$state" == enabled ]]
+
+# The Tailscale repo file is in the image and disabled.
+[[ -f /etc/yum.repos.d/tailscale.repo ]]
+grep -qx 'enabled=0' /etc/yum.repos.d/tailscale.repo
+
 # is-enabled exits non-zero for a disabled unit: do not let set -e stop here.
 state="$(systemctl is-enabled avahi-daemon.service 2>&1 || true)"
 echo "avahi-daemon: $state"

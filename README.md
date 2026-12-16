@@ -19,7 +19,7 @@ You install a host with the Fedora netinst ISO and a Kickstart file.
 | Component | Source | Notes |
 | --- | --- | --- |
 | tmux, rsync | RPM (Fedora) | tmux keeps agents running after you disconnect. |
-| Tailscale | static tgz from pkgs.tailscale.com | The build checks the Tailscale signature. The daily image build brings the newest version. Self-update is off. `tailscaled` is enabled. |
+| Tailscale | RPM (Tailscale repo) | dnf checks the package signature. The daily image build brings the newest version. Self-update is off. `tailscaled` is enabled. |
 | NetBird | RPM (netbird repo) | RPM scripts are off. The image has its own `netbird.service`. |
 | mise | RPM (COPR `jdxcode/mise`) | COPR is disabled after install. |
 | Docker CE, buildx, compose, rootless extras | RPM (docker.com repo) | `docker.socket` is on. Podman stays. |
@@ -27,6 +27,8 @@ You install a host with the Fedora netinst ISO and a Kickstart file.
 | toolbox, distrobox | RPM (Fedora) | |
 | bash, fish, zsh | base and RPM | fish and zsh are listed in `/etc/shells`. |
 | git, git-lfs | RPM (Fedora) | |
+| which, ripgrep, fd, patch, xxd, yq, sqlite, zip, wget, tree, bc, poppler-utils, htop, vim, ImageMagick | RPM (Fedora) | Small CLI tools. Linters, cmake, ninja and similar project tools are not in the image. Use mise per project. |
+| buildah | RPM (Fedora) | |
 | gcc, g++, make, pkgconf | RPM (Fedora) | |
 | node (lts), uv, claude, codex | mise, system scope | In `/usr/share/mise/installs`. |
 | gh, glab, fj (Forgejo), tea (Gitea) | mise, system scope | `tea` is pinned (0.16.0). The others use `latest`. |
@@ -38,6 +40,7 @@ Other settings in the image:
 - The default target is `multi-user.target` (no graphical session).
 - sshd allows keys only and no root login (`PermitRootLogin no`, `PasswordAuthentication no`).
 - sshd sets `BASH_ENV`, so non-interactive SSH commands find the mise tools.
+- `fwupd-refresh.timer` is on. It refreshes the list of firmware updates. It installs nothing.
 - `DISABLE_AUTOUPDATER=1` stops claude from updating itself into read-only `/usr`.
 - Docker uses `ip-forward-no-drop` so libvirt networks keep working.
 - Docker uses the journald log driver.
@@ -469,14 +472,15 @@ File: `.github/workflows/build.yml`.
 
 - Real hardware, real VPN logins and T3 Code are not covered by automated tests. Test them by hand.
   The VM tests use one virtual UEFI machine.
-- The image is for x86_64 only. The Tailscale download and the Docker repo URL use x86_64.
+- The image is for x86_64 only. The Docker repo check and the `tea` download use x86_64.
 - Rawhide (`latest`) can break at any time.
 - The docker.com repo can lag a new Fedora release.
   `35-docker.sh` then falls back to the repo of an older release (at most two back) and prints a warning.
 - System mise tools update only with the image (daily CI build).
   Users can install newer versions with `mise use -g`.
 - The daily build takes the newest Tailscale version without review.
-  The smoke tests run before publish. If Tailscale changes its root keys, the build stops.
+  The smoke tests run before publish. dnf checks the signature, but it gets the key from the
+  Tailscale site on each build. The Docker and NetBird repos work the same way.
 - The admin user has no password by default. Group `wheel` has a `NOPASSWD` rule,
   so `sudo` works without one.
 - Docker publishes ports (`-p 8080:80`) on 127.0.0.1 by default, because Docker ports bypass

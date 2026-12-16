@@ -148,6 +148,8 @@ t_services() {
 		echo "$s: $out"
 	done
 	grep -qx enabled < <(admin 'systemctl is-enabled docker.service')
+	grep -qx enabled < <(admin 'systemctl is-enabled fwupd-refresh.timer')
+	grep -qx active < <(admin 'systemctl is-active fwupd-refresh.timer')
 	local zone
 	zone="$(admin 'sudo firewall-cmd --zone=trusted --list-interfaces')"
 	echo "trusted: $zone"
