@@ -1,0 +1,22 @@
+[Unit]
+Description=Mark the installed image as signature verified
+Documentation=file:///usr/libexec/fedora-agentic/enforce-signature
+After=network-online.target fedora-agentic-vpn-join.service
+Wants=network-online.target
+# Both units call bootc. Do not run them at the same time.
+Before=bootc-fetch-apply-updates.service
+ConditionPathExists=/etc/containers/policy.json
+# Stop after 5 failed tries.
+StartLimitIntervalSec=1h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+# The tag can be newer than the installed image. Then bootc downloads layers.
+TimeoutStartSec=30min
+ExecStart=/usr/libexec/fedora-agentic/enforce-signature
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

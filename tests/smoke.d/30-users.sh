@@ -40,9 +40,10 @@ run_as() {
 		"$@"
 }
 
-# --admin uses group sudo (passwordless rule), not wheel.
+# --admin uses group wheel (passwordless rule in /etc/sudoers.d/fedora-agentic-wheel).
 agentic-user add "$name" --admin
-grep -qx sudo < <(id -nG "$name" | tr ' ' '\n') || fail "--admin did not add group sudo"
+grep -qx wheel < <(id -nG "$name" | tr ' ' '\n') || fail "--admin did not add group wheel"
+run_as sudo -n true || fail "admin user cannot use sudo without a password"
 # Re-adding without --shell keeps the shell (set to zsh above).
 [[ "$(getent passwd "$name" | cut -d: -f7)" == /usr/bin/zsh ]] || fail "re-add reset the shell"
 

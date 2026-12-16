@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Final cleanup. Modeled on ublue-os/ucore ucore/cleanup.sh.
+# Final cleanup.
 # build.sh always runs this script last.
 set -euo pipefail
 
@@ -8,8 +8,8 @@ find /tmp/* -maxdepth 0 -type d \! -name rpms -exec rm -fr {} \; 2>/dev/null || 
 find /var/* -maxdepth 0 -type d \! -name cache -exec rm -fr {} \;
 find /var/cache/* -maxdepth 0 -type d \! -name libdnf5 \! -name rpm-ostree -exec rm -fr {} \; 2>/dev/null || true
 
-# Note: uCore also resets /etc/containers/policy.json here. We do not.
-# The signing step (40-signing.sh) owns that file.
+# This script does not touch /etc/containers/policy.json.
+# The signing step (40-signing.sh) owns it.
 
 # Remove build-time runtime files without following symlinks or entering mounts.
 clean_runtime_dir() {

@@ -1,6 +1,6 @@
 # System scope: lowest precedence. Users override in ~/.config/mise/config.toml.
 [settings]
-# /usr/local is /var/usrlocal on bootc. Keep installs in /usr (image content).
+# /usr/local is read-only on the host. Keep installs in /usr (image content).
 system_installs_dir = "/usr/share/mise/installs"
 system_shims_dir = "/usr/share/mise/shims"
 

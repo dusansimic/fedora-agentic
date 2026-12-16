@@ -3,13 +3,15 @@ min_version = "2026.11.0"
 [tools]
 # Pinned: CI and local runs must use the same linter versions.
 cosign = "3.1.6"
-"aqua:coreos/butane" = "0.29.0"
 shellcheck = "0.12.0"
 shfmt = "3.15.0"
 jactionlint = "2.7.2"
 hadolint = "2.16.1"
 taplo = "0.10.0"
 jq = "1.8.2"
+# ksvalidator checks the rendered Kickstart files. uv runs the pipx package.
+uv = "0.13.14"
+"pipx:pykickstart" = "3.78"
 
 [env]
 _.file = "image.env"
@@ -17,18 +19,26 @@ _.file = "image.env"
 LOCAL_TAG = "{{ cwd | basename | lower | replace(from='_', to='-') | replace(from=' ', to='-') }}"
 
 [tasks.build]
-description = "Build the image locally. Tag: localhost/$IMAGE_NAME:$LOCAL_TAG (override: usage arg or LOCAL_TAG env)"
-usage = 'arg "[tag]" help="Image tag" default=""'
+description = "Build the image locally. Tag: localhost/$IMAGE_NAME:$LOCAL_TAG (override: usage arg or LOCAL_TAG env). --channel stable|latest picks the base"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+channel="${usage_channel:-stable}"
+base_tag="$(scripts/channel.sh "$channel")"
 tag="${usage_tag:-}"
-tag="${tag:-$LOCAL_TAG}"
+if [[ -z "$tag" ]]; then
+  tag="$LOCAL_TAG"
+  [[ "$channel" == stable ]] || tag="$LOCAL_TAG-$channel"
+fi
 cpus="0-$(( $(nproc) - 3 ))"
 # Podman does not invalidate the RUN cache when the bind-mounted ctx stage
 # changes. Hash all build inputs (content + mode) into a build arg instead.
 ctx_hash="$(find build_files system_files keys -type f -printf '%m %p\n' -exec sha256sum {} + | sort | sha256sum | cut -c1-16)"
-args=(--build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "BASE_TAG=$BASE_TAG"
+args=(--build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "BASE_TAG=$base_tag"
   --build-arg "CTX_HASH=$ctx_hash"
   -t "localhost/${IMAGE_NAME}:${tag}")
 tok="${GITHUB_TOKEN:-}"
@@ -52,7 +62,7 @@ _GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
 '''
 
 [tasks.lint]
-description = "shellcheck, shfmt, hadolint, jactionlint, taplo"
+description = "shellcheck, shfmt, hadolint, jactionlint, taplo, Kickstart render test"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -64,16 +74,27 @@ fi
 hadolint Containerfile
 if compgen -G ".github/workflows/*.y*ml" >/dev/null; then jactionlint; fi
 taplo check mise.toml
+# Renders sample Kickstart files (SIGNED=0 and 1) and runs ksvalidator on them.
+command -v ksvalidator >/dev/null || { echo 'ksvalidator not found' >&2; exit 1; }
+tests/kickstart-render.sh >/dev/null
 '''
 
 [tasks."test:smoke"]
 description = "Run tests/container-smoke.sh against the local image"
-usage = 'arg "[tag]" help="Image tag" default=""'
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+channel="${usage_channel:-stable}"
+scripts/channel.sh "$channel" >/dev/null
 tag="${usage_tag:-}"
-tag="${tag:-$LOCAL_TAG}"
+if [[ -z "$tag" ]]; then
+  tag="$LOCAL_TAG"
+  [[ "$channel" == stable ]] || tag="$LOCAL_TAG-$channel"
+fi
 tests/container-smoke.sh "localhost/${IMAGE_NAME}:${tag}"
 '''
 
@@ -81,36 +102,59 @@ tests/container-smoke.sh "localhost/${IMAGE_NAME}:${tag}"
 description = "Write .state/ports.env (hash of repo path, range 20000-29999)"
 run = "scripts/ports.sh"
 
-[tasks.butane]
-description = "Render .state/<hostname>.ign from env vars (see butane/README.md)"
+[tasks.kickstart]
+description = "Render .state/<hostname>.ks from env vars (see kickstart/README.md)"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-out="$(scripts/render-butane.sh)"
-echo "Ignition file: $out"
-echo "Install: sudo coreos-installer install /dev/X --ignition-file $out"
+out="$(scripts/render-kickstart.sh)"
+echo "Kickstart file: $out"
+echo "Give it to Anaconda: copy it as ks.cfg to a USB stick labeled OEMDRV, or use inst.ks=. See kickstart/README.md"
+echo "WARNING: the install erases the target disk completely."
 '''
 
+[tasks."test:kickstart"]
+description = "Test scripts/render-kickstart.sh (host only, no root, no network)"
+run = "tests/kickstart-render.sh"
+
 [tasks."vm:registry"]
-description = "Start the local registry (rootless podman) and push the local image to it"
-usage = 'arg "[tag]" help="Image tag" default=""'
+description = "Start the local registry (rootless podman), push the local image and sign it with a throwaway key"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-exec scripts/vm.sh registry "${usage_tag:-}"
+exec scripts/vm.sh registry ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
 '''
 
 [tasks."vm:up"]
-description = "Boot a Fedora CoreOS VM that autorebases to the image in the local registry"
-usage = 'arg "[tag]" help="Image tag" default=""'
+description = "Install the image from the local registry in a VM with Anaconda (SIGNED=1), boot it, wait for SSH"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-exec scripts/vm.sh up "${usage_tag:-}"
+exec scripts/vm.sh up ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
+'''
+
+[tasks."vm:refuse"]
+description = "An unsigned image must fail to install (the installer refuses it)"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec scripts/vm.sh refuse ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
 '''
 
 [tasks."vm:ssh"]
-description = "ssh into the VM as core (throwaway key)"
+description = "ssh into the VM as alice (throwaway key)"
 run = "scripts/vm.sh ssh"
 
 [tasks."vm:test"]
@@ -118,8 +162,8 @@ description = "Run tests/vm-acceptance.sh against the running VM"
 run = "tests/vm-acceptance.sh"
 
 [tasks."vm:down"]
-description = "Stop the VM and the registry (--purge removes VM state, keeps the FCOS base)"
-usage = 'flag "--purge" help="Remove overlay and VM state"'
+description = "Stop the VM and the registry (--purge removes VM state, keeps the installer cache)"
+usage = 'flag "--purge" help="Remove VM state"'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail

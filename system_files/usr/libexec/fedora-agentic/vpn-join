@@ -50,6 +50,8 @@ join_tailscale() {
 	log "tailscale up (${#extra[@]} extra args)"
 	if timeout 120 tailscale up --auth-key="file:$key" "${extra[@]}"; then
 		rm -f -- "$key" "$dir/tailscale.args"
+		# "tailscale up" resets this setting. /usr is read-only: no self-update.
+		tailscale set --auto-update=false || log "could not turn off the tailscale self-update"
 		log "tailscale joined, key and args files removed"
 	else
 		log "tailscale up failed, key file kept"

@@ -1,0 +1,109 @@
+# Kickstart install
+
+`scripts/render-kickstart.sh` makes a Kickstart file for a new fedora-agentic host.
+Anaconda (the Fedora installer) reads this file and installs the image.
+Run the script with `mise run kickstart`. The file goes to `.state/<hostname>.ks`
+(git-ignored, mode 0600). It can hold secrets, so do not share it.
+
+**WARNING: the install erases the target disk completely.**
+Set `DISK` with care. Other disks stay untouched.
+
+## Variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DISK` | none, required | Target disk: `nvme0n1`, `sda`, `vda`, or `disk/by-id/NAME`. A leading `/dev/` is removed. Lists, spaces and globs are refused |
+| `ADMIN_USER` | `alice` | Admin user (group `wheel`, sudo without password). `root` is refused |
+| `SSH_KEYS` | none | SSH public keys for the admin user, one per line |
+| `SSH_KEY_FILE` | none | File with SSH public keys. One of the two key variables is required. Keys must not contain double quotes, backslashes or control characters |
+| `PASSWORD_HASH` | none | Password hash for the admin user (`mkpasswd -m yescrypt`). Without it the user has no password. SSH key login still works |
+| `INSTALL_HOSTNAME` | `fedora-agentic` | Host name. Also the name of the output file |
+| `SWAP_SIZE` | `16384` | Swap partition size in MiB. `0` means no swap partition |
+| `IMAGE_REF` | `ghcr.io/dusansimic/fedora-agentic:stable` | Image to install. Use `:latest` for the Rawhide channel |
+| `SIGNED` | `1` | `1` checks the image signature. `0` turns the check off and prints a warning |
+| `COSIGN_PUB` | `keys/cosign.pub` | Cosign public key. Required when `SIGNED=1` |
+| `SIGNED_IDENTITY` | none | Repository name for the signature check. Use it with a test registry (see below) |
+| `END_ACTION` | `reboot` | `reboot` or `poweroff` at the end of the install |
+| `TAILSCALE_AUTHKEY` | none | Written to `/etc/fedora-agentic/secrets/tailscale.authkey` |
+| `TAILSCALE_ARGS` | none | Extra `tailscale up` arguments (`tailscale.args`) |
+| `NETBIRD_SETUPKEY` | none | NetBird setup key (`netbird.setupkey`) |
+| `NETBIRD_MANAGEMENT_URL` | none | NetBird management URL (`netbird.management-url`) |
+| `OUT_DIR` | `.state` | Output directory |
+
+The script stops with an error for each value that is not valid. It writes no file in that case.
+
+## How to use the file
+
+Download the Fedora netinst ISO and boot the target host from it.
+Then give the file to Anaconda in one of two ways.
+
+1. USB stick. Label a stick `OEMDRV`. Copy the file to it with the name `ks.cfg`.
+   Keep the stick in the host when it boots. Anaconda finds the file by itself.
+2. Boot option. Put the file on an HTTP server the host can reach. At the boot menu,
+   edit the kernel line and add `inst.ks=http://SERVER/agent1.ks`.
+   HTTP is not encrypted. If the file holds VPN keys, use a USB stick or a trusted network.
+
+Example:
+
+```sh
+SSH_KEY_FILE=~/.ssh/id_ed25519.pub INSTALL_HOSTNAME=agent1 DISK=nvme0n1 mise run kickstart
+```
+
+The install takes one boot. After it, the host is ready for SSH login with the admin user.
+
+After the install, remove the USB stick with the installer and the `OEMDRV` stick.
+**If the host boots from the installer again, it finds `ks.cfg` and erases the disk again.**
+
+## Warnings
+
+- The file uses the Kickstart verb `ostreecontainer`. Do not change it to `bootc`.
+  The `bootc` verb gives the home directory the wrong SELinux label (`var_t`).
+  Then sshd cannot read `authorized_keys`, and every SSH login fails.
+  There is no password, so the host is locked out.
+- `clearpart --all` erases every disk that Anaconda may use. The file limits this with
+  `ignoredisk --only-use=DISK`. This is why `DISK` is required. Check the disk name
+  (`lsblk`, or `ls /dev/disk/by-id`) before you start. A `disk/by-id` name is the safest choice.
+
+## Secrets
+
+- The VPN values go into the file as base64 text. A special character cannot break the script.
+- `%post` writes them to `/etc/fedora-agentic/secrets/` in the new system.
+  The directory is mode 0700. The files are mode 0600. No file is readable by other users, not even for a moment.
+- The `%pre` and `%post` sections do not use `set -x` or `--log`, so no secret goes to a log.
+- Anaconda keeps a full copy of the Kickstart file in `/root/original-ks.cfg` and `/root/anaconda-ks.cfg`.
+  The image deletes both files at first boot. `%post` deletes the script copy that Anaconda leaves in `/tmp`.
+  The file on your USB stick or server stays.
+  Delete it after the install.
+- The `vpn-join` service of the image reads the key files and deletes them after a join.
+
+## Signature check
+
+With `SIGNED=1`, `%pre` puts the public key, a `registries.d` entry and a policy in the installer.
+The policy rejects everything except the image repository. Anaconda then checks the signature
+and stops the install when it fails.
+
+The image already holds a policy for `ghcr.io/dusansimic/fedora-agentic`.
+For any other repository, `%post` also writes the key, the `registries.d` entry and a policy
+into the new system. This policy rejects other signers but permits the other transports,
+so Podman keeps working.
+
+## Test registry
+
+If the registry part of `IMAGE_REF` has a port (for example `10.0.2.2:5000/fedora-agentic:int`),
+the script treats it as a test registry on plain HTTP. It writes
+`/etc/containers/registries.conf.d/99-fedora-agentic-insecure.conf` with `insecure = true`
+in the installer and in the new system. `SIGNED=1` also works with a test registry.
+
+A signed image has the identity of the name it was pushed with. In a VM test, the host pushes
+to `127.0.0.1:5000` and the VM pulls from `10.0.2.2:5000`. Set `SIGNED_IDENTITY` to the pushed name.
+The policy then uses `exactRepository` with this name:
+
+```sh
+IMAGE_REF=10.0.2.2:5000/fedora-agentic:int SIGNED_IDENTITY=127.0.0.1:5000/fedora-agentic \
+	SSH_KEY_FILE=key.pub DISK=vda COSIGN_PUB=test.pub mise run kickstart
+```
+
+## Tests
+
+`mise run test:kickstart` tests the script with good and bad values. It needs no root and no network.
+`mise run lint` runs this test too. It also validates sample files with `ksvalidator`.

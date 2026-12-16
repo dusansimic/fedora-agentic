@@ -1,0 +1,62 @@
+# Kickstart file for a fedora-agentic host.
+# scripts/render-kickstart.sh fills the @@...@@ tokens. Do not edit the output.
+# WARNING: this file erases the target disk completely.
+
+text
+lang en_US.UTF-8
+keyboard us
+timezone UTC --utc
+network --bootproto=dhcp --activate --hostname=@@HOSTNAME@@
+
+# Only this disk is used. Other disks stay untouched (clearpart --all applies
+# to every disk that ignoredisk allows).
+ignoredisk --only-use=@@DISK@@
+zerombr
+clearpart --all --initlabel --disklabel=gpt
+reqpart --add-boot
+@@SWAP_LINE@@
+part / --grow --fstype=ext4
+
+rootpw --lock
+user --name=@@ADMIN_USER@@ --groups=wheel@@USER_PASSWORD@@
+@@SSHKEY_LINES@@
+
+# Use "ostreecontainer", not "bootc". The bootc verb leaves the home
+# directory with the SELinux label var_t. Then sshd cannot read
+# authorized_keys and every SSH key login fails. ostreecontainer sets the
+# labels correctly. Change this only after the VM test for authorized_keys
+# labels passes with the bootc verb.
+ostreecontainer --url=@@IMAGE_REF@@ --transport=registry@@OSTREE_OPTS@@
+@@END_ACTION@@
+
+# %pre runs in the installer. It writes the signature policy and registry
+# settings that Anaconda uses to pull the image. All file content is base64,
+# so no value can end a section or break shell quoting.
+%pre --interpreter /bin/bash --erroronfail
+set -eo pipefail
+# put MODE PATH BASE64. The file is never readable by others while it is written.
+# The installer has no base64 command, but it has Python.
+put() {
+	(umask 022 && mkdir -p "$(dirname "$2")")
+	(umask 077 && printf '%s' "$3" | python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' >"$2")
+	chmod "$1" "$2"
+}
+@@PRE_BODY@@
+%end
+
+# %post runs in the new system. The secrets stay in 0600 files. Shell tracing
+# and --log are off here on purpose: a log would show secret values.
+# Anaconda saves this Kickstart in /root. The image deletes the copies at
+# first boot (tmpfiles.d).
+%post --interpreter /bin/bash --erroronfail
+# Anaconda leaves a copy of this script, with all values, in /tmp of the new
+# system. Delete it first. bash keeps the open file and continues.
+rm -f -- "$0"
+set -eo pipefail
+put() {
+	(umask 022 && mkdir -p "$(dirname "$2")")
+	(umask 077 && printf '%s' "$3" | base64 -d >"$2")
+	chmod "$1" "$2"
+}
+@@POST_BODY@@
+%end

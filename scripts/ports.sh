@@ -14,5 +14,6 @@ cat >"$root/.state/ports.env" <<EOT
 BASE_PORT=$base
 REGISTRY_PORT=$base
 VM_SSH_PORT=$((base + 1))
+HTTP_PORT=$((base + 2))
 EOT
 echo "$root/.state/ports.env"

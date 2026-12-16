@@ -3,6 +3,7 @@
 set -euo pipefail
 
 systemctl enable tailscaled.service netbird.service netavark-firewalld-reload.service
-
-# uCore ships these disabled. Keep them disabled.
-systemctl disable cockpit.socket zincati.service 2>/dev/null || true
+# Stages image updates (see the 10-stage-only.conf drop-in).
+systemctl enable bootc-fetch-apply-updates.timer
+# Refreshes the list of firmware updates. It installs nothing.
+systemctl enable fwupd-refresh.timer
