@@ -1,11 +1,11 @@
-min_version = "2026.11.0"
+min_version = "2026.12.11"
 
 [tools]
 # Pinned: CI and local runs must use the same linter versions.
 cosign = "3.1.6"
 shellcheck = "0.12.0"
 shfmt = "3.15.0"
-jactionlint = "2.7.2"
+arbitre = "3.0.0"
 hadolint = "2.16.1"
 taplo = "0.10.0"
 jq = "1.8.2"
@@ -62,7 +62,7 @@ _GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
 '''
 
 [tasks.lint]
-description = "shellcheck, shfmt, hadolint, jactionlint, taplo, Kickstart render test"
+description = "shellcheck, shfmt, hadolint, arbitre, taplo, Kickstart render test"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -72,7 +72,7 @@ if [[ -n "${sh[*]:-}" ]]; then
   shfmt -d -i 0 -ci "${sh[@]}"
 fi
 hadolint Containerfile
-if compgen -G ".github/workflows/*.y*ml" >/dev/null; then jactionlint; fi
+if compgen -G ".github/workflows/*.y*ml" >/dev/null; then arbitre; fi
 taplo check mise.toml
 # Renders sample Kickstart files (SIGNED=0 and 1) and runs ksvalidator on them.
 command -v ksvalidator >/dev/null || { echo 'ksvalidator not found' >&2; exit 1; }
