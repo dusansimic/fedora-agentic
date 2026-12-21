@@ -31,7 +31,7 @@ You install a host with the Fedora netinst ISO and a Kickstart file.
 | buildah | RPM (Fedora) | |
 | gcc, g++, make, pkgconf | RPM (Fedora) | |
 | node (lts), uv, claude, codex | mise, system scope | In `/usr/share/mise/installs`. |
-| gh, glab, fj (Forgejo), tea (Gitea) | mise, system scope | `tea` is pinned (0.16.0). The others use `latest`. |
+| gh, fj (Forgejo) | mise, system scope | Both use `latest`. |
 
 The image has no ZFS and no Cockpit.
 
@@ -320,9 +320,7 @@ tmux attach -t work  # come back
 | Forge | Command |
 | --- | --- |
 | GitHub | `gh auth login` |
-| GitLab | `glab auth login` |
 | Forgejo (Codeberg) | `fj auth login`. If it fails, see `fj auth --help`. |
-| Gitea | `tea login add` |
 
 ### Docker
 
@@ -472,7 +470,7 @@ File: `.github/workflows/build.yml`.
 
 - Real hardware, real VPN logins and T3 Code are not covered by automated tests. Test them by hand.
   The VM tests use one virtual UEFI machine.
-- The image is for x86_64 only. The Docker repo check and the `tea` download use x86_64.
+- The image is for x86_64 only. The Docker repo check uses x86_64.
 - Rawhide (`latest`) can break at any time.
 - The docker.com repo can lag a new Fedora release.
   `35-docker.sh` then falls back to the repo of an older release (at most two back) and prints a warning.

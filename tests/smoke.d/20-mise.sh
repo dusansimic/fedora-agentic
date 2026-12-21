@@ -20,9 +20,7 @@ cmds=(
 	"node -v"
 	"uv --version"
 	"gh --version"
-	"glab --version"
 	"fj version"
-	"tea --version"
 )
 # "a && b" works in bash, zsh and fish. "set -e" does not (fish: erase).
 script=""

@@ -16,10 +16,7 @@ claude = "latest"
 codex = "latest"
 # D15: forge CLIs
 gh = "latest"
-glab = "latest"
 "forgejo:forgejo-contrib/forgejo-cli" = { version = "latest", bin = "fj" }
-# gitea.com has no version discovery for http:. Pin it.
-"http:tea" = { version = "0.16.0", url = "https://gitea.com/gitea/tea/releases/download/v{{ version }}/tea-{{ version }}-linux-amd64", bin = "tea" }
 
 [tasks."agentic:bootstrap"]
 description = "Set up this account: adopt dotfiles, podman socket, optional rootless Docker (args: [--rootless-docker] [REPO])"
