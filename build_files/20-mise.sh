@@ -28,7 +28,7 @@ mise ls
 
 # Installs must live under /usr/share/mise. The throwaway HOME is removed.
 [[ -d /usr/share/mise/installs && -d /usr/share/mise/shims ]]
-for tool in claude codex node uv gh glab fj tea; do
+for tool in claude codex node uv gh fj; do
 	[[ -e /usr/share/mise/shims/$tool ]] || {
 		echo "missing shim: $tool" >&2
 		exit 1

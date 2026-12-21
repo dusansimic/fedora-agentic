@@ -163,7 +163,7 @@ t_create_users() {
 	admin "sudo agentic-user add carol --key '$pubkey' --shell fish"
 }
 
-tools_cmd='claude --version && codex --version && node -v && gh --version && glab --version && fj version && tea --version'
+tools_cmd='claude --version && codex --version && node -v && gh --version && fj version'
 t_tools_for() {
 	local u="$1"
 	vm "$u" "$tools_cmd"
