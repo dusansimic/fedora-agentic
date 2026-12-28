@@ -105,7 +105,19 @@ TOML
 	fi
 fi
 
-# 4. Marker. The login hint stops after this.
+# 4. Desktop MCP server for Claude Code. Codex reads it from /etc/codex/config.toml.
+# "mcp add" does not start the server and needs no network. It fails if the name exists.
+if out="$(claude mcp add --scope user desktop -- /usr/bin/python3 /usr/libexec/fedora-agentic/desktop-mcp 2>&1)"; then
+	summary+=("MCP server desktop registered for Claude Code")
+elif [[ "$out" == *"already exists"* ]]; then
+	summary+=("MCP server desktop already registered for Claude Code")
+else
+	echo "warning: could not register the MCP server desktop for Claude Code:" >&2
+	echo "         $out" >&2
+	summary+=("MCP server desktop NOT registered for Claude Code")
+fi
+
+# 5. Marker. The login hint stops after this.
 mkdir -p "$state_dir"
 date -u +%FT%TZ >"$state_dir/bootstrapped"
 

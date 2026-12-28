@@ -1,0 +1,650 @@
+#!/usr/bin/python3
+# Ported from pingdotgg/t3os (MIT, commit d40d76f): stick/root/usr/local/bin/t3os-space. License: /usr/share/licenses/fedora-agentic/t3os-LICENSE
+"""Agent screens: one private X display (Xvnc and Openbox) for each agent session.
+
+The daemon (fedora-agentic-screend.service, one for each user) listens on
+$XDG_RUNTIME_DIR/agentic-screens/ctl.sock. The desktop MCP server of each agent
+session opens one connection and sends {"op": "create"}. When that connection
+ends, the screen waits 30 minutes (AGENTIC_SCREEN_KEEP seconds) for a new
+connection with the same key. Then the daemon destroys it. Screen N is display
+:N. All that the daemon starts on it runs in agentic-screen-N.slice.
+
+A create request can carry the key of the agent session. The daemon then writes
+the display to by-key/<key>, and bash_env.sh reads it, so the shell commands of
+the session use its screen. While the screen waits for its session, the file is
+by-key/<key>.<N>, which bash_env.sh does not read.
+
+  agentic-screen daemon    run the daemon (the user service does this)
+  agentic-screen list      live screens: number, display, label
+  agentic-screen watch N   commands to see screen N from your computer
+  agentic-screen hold      create a screen and keep it until Ctrl+C (testing)
+"""
+
+import contextlib
+import glob
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+DIR = f"{os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'}/agentic-screens"
+HOME = os.path.expanduser("~")
+AGENTS = {"claude", "codex"}  # never stopped by a sweep
+TMUX = "tmux: server"  # not stopped either, because all sessions of this user are in it
+NUMBERS = range(101, 200)  # display numbers. All users of the host share them.
+MAX = 20  # screens of one user
+TRIES = 10  # display numbers that one create tries
+KEEP = 30 * 60  # seconds that a screen waits for its session to come back
+KEEP_MAX = 3  # screens that can wait at once. Each one can hold a browser
+LISTEN_FD = 3  # the socket from systemd
+
+
+class NotOurs(RuntimeError):
+    """The display did not become ours, for example because another user took the number."""
+
+
+def display(n: int) -> str:
+    return f":{n}"
+
+
+def x_socket(n: int) -> str:
+    return f"/tmp/.X11-unix/X{n}"
+
+
+def x_lock(n: int) -> str:
+    return f"/tmp/.X{n}-lock"
+
+
+def ctl() -> str:
+    return f"{DIR}/ctl.sock"
+
+
+def xauth_file() -> str:
+    """The cookies of all screens, for X clients."""
+    return f"{DIR}/xauth"
+
+
+def auth_file(n: int) -> str:
+    """The cookie of screen n only, for its X server. A server accepts each cookie in its
+    file, so with one file for all, one cookie would open all screens."""
+    return f"{DIR}/{n}.auth"
+
+
+def vnc_socket(n: int) -> str:
+    return f"{DIR}/{n}.vnc"
+
+
+def profile(n: int) -> str:
+    return f"{HOME}/.cache/agentic-screens/{n}"
+
+
+def slice_name(n: int) -> str:
+    return f"agentic-screen-{n}.slice"
+
+
+def new_unit(n: int) -> str:
+    return f"agentic-screen-{n}-{os.urandom(4).hex()}.service"
+
+
+def in_screen(n: int, *argv: str, cwd: str | None = None, unit: str | None = None, app: bool = False) -> None:
+    """Starts argv on screen n, inside its slice. `app`: a program of the agent."""
+    # By default systemd replaces ${VAR} in argv before the program sees it. It also stops
+    # an app when its first process ends, and `code .` and `app &` go on without that one.
+    out = subprocess.run(
+        [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--collect",
+            "--expand-environment=no",
+            f"--slice={slice_name(n)}",
+            "-E",
+            f"DISPLAY={display(n)}",
+            "-E",
+            f"XAUTHORITY={xauth_file()}",
+            *([f"--working-directory={cwd}"] if cwd else []),
+            *([f"--unit={unit}"] if unit else []),
+            *(["--property=ExitType=cgroup"] if app else []),
+            "--",
+            *argv,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip() or f"cannot start {argv[0]}")
+
+
+def write_xauth(path: str, cookies: dict[int, bytes]) -> None:
+    """Makes the cookie file at `path` hold the cookies of exactly these screens."""
+    if not cookies:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        return
+    new = f"{path}.new"
+    for left in glob.glob(f"{new}*"):  # also the lock files of an xauth that was killed
+        os.remove(left)
+    host, name = os.uname().nodename.encode(), b"MIT-MAGIC-COOKIE-1"
+    entries = ""
+    for n, cookie in sorted(cookies.items()):
+        # Family ffff (wild) matches each host name, so a new host name does not lock us out.
+        fields = (host, str(n).encode(), name, cookie)
+        entries += " ".join(["ffff", *(f"{len(f):04x} {f.hex()}" for f in fields)]) + "\n"
+    # On stdin, because every user can read a command line in /proc.
+    out = subprocess.run(
+        ["xauth", "-q", "-f", new, "nmerge", "-"], input=entries, check=False, capture_output=True, text=True
+    )
+    if out.returncode:
+        raise OSError(f"xauth failed: {out.stderr.strip()}")
+    os.replace(new, path)
+
+
+def peer(address: str) -> tuple[int, int] | None:
+    """PID and UID of the process that listens on a Unix socket. None if no process does."""
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(address)
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+        except OSError:  # something is there, but it is not for us
+            return (0, -1)
+        pid, uid, _ = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        return pid, uid
+
+
+def in_slice(pid: int, n: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            return f"/{slice_name(n)}/" in f.read()
+    except OSError:
+        return False
+
+
+def ours(n: int) -> bool:
+    """The X server of our screen n listens on display :n. Every user can make these sockets,
+    and a server without access control accepts any cookie, so look at the process behind them."""
+    # X clients use the abstract socket first, then the file.
+    found = [peer("\0" + x_socket(n)), peer(x_socket(n))]
+    return all(p is not None and p[1] == os.getuid() and in_slice(p[0], n) for p in found)
+
+
+def foreign(path: str) -> bool:
+    """The file exists and belongs to another user."""
+    try:
+        return os.lstat(path).st_uid != os.getuid()
+    except FileNotFoundError:
+        return False
+
+
+def remove_x_files(n: int) -> None:
+    """Deletes what a killed X server of this user left. Never the files of another user."""
+    if peer(x_socket(n)) or peer("\0" + x_socket(n)):
+        return
+    for path in (x_socket(n), x_lock(n)):
+        with contextlib.suppress(OSError):
+            if not foreign(path):
+                os.remove(path)
+
+
+def wait_for_x(n: int, unit: str) -> None:
+    """Returns when the X server of screen n accepts our cookie."""
+    for _ in range(100):
+        if ours(n):
+            break
+        if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False).returncode:
+            raise NotOurs(f"the X server on {display(n)} stopped at its start")
+        time.sleep(0.1)
+    else:
+        raise NotOurs(f"the X server on {display(n)} is not ours")
+    # Send the cookie only now. Before this, the server of another user could get it.
+    env = {**os.environ, "DISPLAY": display(n), "XAUTHORITY": xauth_file()}
+    if subprocess.run(["xdpyinfo"], env=env, check=False, capture_output=True, timeout=30).returncode:
+        raise NotOurs(f"the X server on {display(n)} does not accept our cookie")
+
+
+def watch_vnc(path: str) -> None:
+    """Stays connected to a screen until its X server stops, and never asks for a picture.
+
+    With no viewer, Xvnc runs its frame clock at 1 FPS, so an app that waits for each
+    frame looks frozen (TigerVNC 1.15, VNCServerST::handleTimeout)."""
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(path)
+        with conn.makefile("rb") as server:
+
+            def read(size: int) -> bytes:
+                data = server.read(size)
+                if len(data) < size:
+                    raise ConnectionError("the X server closed the connection")
+                return data
+
+            read(12)
+            conn.sendall(b"RFB 003.008\n")
+            read(read(1)[0])  # the security types. We turn on only None, which is 1.
+            conn.sendall(b"\x01")
+            if any(read(4)):
+                raise ConnectionError("the X server refused the connection")
+            conn.sendall(b"\x01")  # share the screen with other viewers
+            with contextlib.suppress(ConnectionError):
+                while conn.recv(65536):
+                    pass
+
+
+def keep_awake(path: str) -> None:
+    """Watches a screen until its X server stops."""
+    for _ in range(20):
+        try:
+            return watch_vnc(path)
+        except OSError as e:  # the X server is not ready
+            error = e
+            time.sleep(0.5)
+    print(f"{path}: {error}, so this screen is slow with no viewer", file=sys.stderr, flush=True)
+
+
+def name(pid: int) -> str:
+    with open(f"/proc/{pid}/comm", errors="replace") as f:  # Linux can cut it inside a letter
+        return f.read().strip()
+
+
+def stat(pid: int) -> tuple[int, str]:
+    """pid's parent and start time."""
+    with open(f"/proc/{pid}/stat", errors="replace") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return int(fields[1]), fields[19]
+
+
+def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
+    """This user's processes outside screen n's slice that were started with
+    DISPLAY set to its display: pid -> start time. Agents start apps from
+    their own shell with DISPLAY=:N, so the slice does not hold them.
+
+    With the session's key, it also returns their parents that the same
+    session started, up to its agent: a shell loop that keeps restarting an
+    app has the key but not the DISPLAY, because bash_env.sh exports it
+    after the loop's shell starts.
+
+    An agent that the session's agent started has this DISPLAY too, but its own
+    screen. So it and all it started are left out, except with `kept`."""
+    want = (f"\0DISPLAY={display(n)}\0".encode(), f"\0DISPLAY={display(n)}.0\0".encode())
+    mark = (f"\0CLAUDE_CODE_SESSION_ID={key}\0".encode(), f"\0CODEX_THREAD_ID={key}\0".encode()) if key else ()
+    envs: dict[int, bytes] = {}
+    for pid in map(int, filter(str.isdigit, os.listdir("/proc"))):
+        try:
+            if pid != os.getpid() and os.stat(f"/proc/{pid}").st_uid == os.getuid():
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    envs[pid] = b"\0" + f.read() + b"\0"
+        except OSError:  # gone, or not readable
+            continue
+    found = {}
+    for pid, env in envs.items():
+        if not any(item in env for item in want):
+            continue
+        try:
+            # The screen's own X server, window manager, and `launch` apps stop with its slice.
+            with open(f"/proc/{pid}/cgroup") as f:
+                if f"/{slice_name(n)}/" in f.read():
+                    continue
+            agent = pid
+            try:
+                while agent in envs and name(agent) not in AGENTS:
+                    agent = stat(agent)[0]
+            except OSError:  # a parent ended just now, so pid has no agent above it any more
+                agent = 0
+            # `timeout` passes the signal on, maybe to an agent, and it ends with its command anyway.
+            if not kept and (name(pid) in (TMUX, "timeout") or any(item in envs.get(agent, b"") for item in want)):
+                continue
+            parent, found[pid] = stat(pid)
+            while mark and any(item in envs.get(parent, b"") for item in mark) and name(parent) not in AGENTS | {TMUX}:
+                grand, started = stat(parent)
+                if name(parent) != "timeout":
+                    found[parent] = started
+                parent = grand
+        except OSError:
+            continue
+    return found
+
+
+def signal_if_same(pid: int, started: str, sig: int) -> None:
+    """Signals pid only if it is still the process that started at `started`.
+    The pidfd pins the process, so a reused PID never gets the signal."""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        with open(f"/proc/{pid}/stat", errors="replace") as f:
+            if f.read().rsplit(")", 1)[1].split()[19] == started:
+                signal.pidfd_send_signal(fd, sig)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def sweep(n: int, key: str = "") -> None:
+    """Stops shell-started apps on screen n before its X server goes, so they
+    do not restart forever or reach the next agent's screen with this number.
+    Scans for 3 s, sending SIGTERM to each match (also ones that appear during
+    the wait), then sends SIGKILL to what is left, twice. Without the
+    session's key, a shell loop started after `export DISPLAY=:N` is not
+    found; its children still are."""
+    deadline = time.monotonic() + 3
+    seen: dict[int, str] = {}
+    while procs := on_display(n, key):
+        new = {p: t for p, t in procs.items() if seen.get(p) != t}
+        if new:
+            print(f"screen {n}: stopping {sorted(new)}", file=sys.stderr, flush=True)
+            for pid, started in new.items():
+                signal_if_same(pid, started, signal.SIGTERM)
+            seen.update(new)
+        if time.monotonic() > deadline:
+            for _ in range(2):
+                for pid, started in on_display(n, key).items():
+                    signal_if_same(pid, started, signal.SIGKILL)
+                time.sleep(0.1)
+            return
+        time.sleep(0.1)
+
+
+def taken(n: int) -> bool:
+    """Something else uses n: an X server of any user, a file of another user, an agent that
+    outlived the last screen n, whose apps would open here, or files of that screen that
+    nobody can delete."""
+    path = x_socket(n)
+    if peer(path) or peer("\0" + path) or foreign(path) or foreign(x_lock(n)) or on_display(n, kept=True):
+        return True
+    # destroy leaves files when the browser still writes its profile.
+    shutil.rmtree(profile(n), ignore_errors=True)
+    return os.path.exists(profile(n))
+
+
+class Screens:
+    def __init__(self) -> None:
+        self.live: dict[int, str] = {}  # n -> label
+        self.free = dict.fromkeys(NUMBERS)  # in the order they became free
+        self.keys: dict[int, str] = {}  # n -> agent session key
+        self.lock = threading.Lock()
+        self.cookies: dict[int, bytes] = {}  # n -> X cookie
+        self.cookie_lock = threading.Lock()
+        self.waiting: dict[int, threading.Event] = {}  # n -> ends the wait. The oldest is first
+        self.keep = KEEP
+
+    def create(self, label: str, key: str = "") -> int:
+        for _ in range(TRIES):
+            with self.lock:
+                if len(self.live) >= MAX:
+                    raise RuntimeError(f"you have {MAX} screens, which is the limit for one user")
+                n = next((n for n in self.free if not taken(n)), None)
+                if n is None:
+                    raise RuntimeError("no display number from :101 to :199 is free")
+                del self.free[n]
+                self.live[n] = label
+            try:
+                self.start(n, key)
+                return n
+            except NotOurs as e:
+                print(f"{e}, so try the next number", file=sys.stderr, flush=True)
+                error = e
+                self.close(n)
+            except Exception:
+                self.close(n)  # stops what did start, and frees the number
+                raise
+        raise RuntimeError(f"cannot start a screen: {error}")
+
+    def start(self, n: int, key: str) -> None:
+        """Starts the X server and the window manager of screen n."""
+        os.makedirs(profile(n), mode=0o700)
+        cookie = os.urandom(16)
+        write_xauth(auth_file(n), {n: cookie})  # before Xvnc starts, which never sees it change
+        self.set_cookie(n, cookie)
+        gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]
+        unit = new_unit(n)
+        in_screen(
+            n, "Xvnc", display(n), "-auth", auth_file(n), "-geometry", "1440x900", "-depth", "24",
+            "-nolisten", "tcp", "-rfbport", "-1", "-rfbunixpath", vnc_socket(n), "-rfbunixmode", "0600",
+            "-SecurityTypes", "None", "-AlwaysShared",
+            "-AcceptSetDesktopSize=0",  # a viewer must not change the size under the agent
+            "-desktop", f"{os.uname().nodename} screen {n}",
+            *(["-rendernode", gpu[0]] if gpu else []),
+            unit=unit,
+        )  # fmt: skip
+        wait_for_x(n, unit)
+        threading.Thread(target=keep_awake, args=(vnc_socket(n),), daemon=True).start()
+        in_screen(n, "openbox")
+        if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):
+            with self.lock:  # another screen of the session can open or close now
+                self.keys[n] = key
+                os.makedirs(f"{DIR}/by-key", mode=0o700, exist_ok=True)
+                with open(f"{DIR}/by-key/.{key}", "w") as f:
+                    f.write(display(n) + "\n")
+                os.replace(f"{DIR}/by-key/.{key}", f"{DIR}/by-key/{key}")
+
+    def set_cookie(self, n: int, cookie: bytes | None) -> None:
+        with self.cookie_lock:
+            if cookie:
+                self.cookies[n] = cookie
+            else:
+                self.cookies.pop(n, None)
+            write_xauth(xauth_file(), self.cookies)
+
+    def close(self, n: int) -> None:
+        """Stops the slice of screen n, deletes its files, and frees the number."""
+        subprocess.run(["systemctl", "--user", "stop", slice_name(n)], check=False, capture_output=True)
+        try:
+            self.set_cookie(n, None)
+        except OSError as e:  # the number must become free in any case
+            print(e, file=sys.stderr, flush=True)
+        remove_x_files(n)
+        # Only now, after the X server stopped. A server with no cookie file can let each user in.
+        for path in (auth_file(n), vnc_socket(n)):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+        shutil.rmtree(profile(n), ignore_errors=True)
+        with self.lock:
+            self.keys.pop(n, None)  # set already if the start failed late
+            self.live.pop(n, None)
+            self.free[n] = None  # last in line, because a script can still have this DISPLAY
+
+    def destroy(self, n: int) -> None:
+        # New shell commands of the session stop using the screen. A newer screen
+        # of the same session keeps the file.
+        key = self.keys.pop(n, "")
+        if key:
+            with self.lock, contextlib.suppress(FileNotFoundError), open(f"{DIR}/by-key/{key}") as f:
+                if f.read() == f"{display(n)}\n":
+                    os.remove(f.name)
+        # Before the X server stops and before n is free, so a new screen never gets them.
+        sweep(n, key)
+        self.close(n)
+
+    def release(self, n: int) -> None:
+        """The connection of screen n ended. T3 Code ends an agent after Stop, and after 2
+        minutes with nothing to do, and the next message starts it again with the same key.
+        So wait for that before the screen goes."""
+        with contextlib.suppress(OSError):  # with a full disk, the screen closes now
+            if n in self.keys and ours(n) and not self.wait(n, f"{DIR}/by-key/{self.keys[n]}"):
+                return
+        self.destroy(n)
+
+    def wait(self, n: int, path: str) -> bool:
+        """False if the session took screen n back."""
+        with self.lock:
+            # The next daemon needs this file after a crash.
+            with open(f"{path}.{n}", "w") as f:
+                f.write(display(n) + "\n")
+            # Until the session takes the screen back, its new shell commands must not get
+            # this DISPLAY. The end of the wait stops everything that has it.
+            with contextlib.suppress(FileNotFoundError), open(path) as f:
+                if f.read() == f"{display(n)}\n":  # not of a second agent with the same session
+                    os.remove(path)
+            wait = self.waiting[n] = threading.Event()
+            for oldest in list(self.waiting.values())[:-KEEP_MAX]:
+                oldest.set()
+        wait.wait(self.keep)
+        with self.lock:
+            if self.waiting.get(n) is not wait:
+                return False
+            del self.waiting[n]
+            os.remove(f"{path}.{n}")
+        return True
+
+    def take_back(self, key: str) -> int | None:
+        """A screen that waits for this session. One with a dead X server closes instead."""
+        with self.lock:
+            for n, wait in reversed(list(self.waiting.items())):
+                if self.keys[n] != key:
+                    continue
+                if ours(n):
+                    os.replace(f"{DIR}/by-key/{key}.{n}", f"{DIR}/by-key/{key}")
+                    del self.waiting[n]
+                    wait.set()
+                    return n
+                wait.set()
+        return None
+
+
+SCREENS = Screens()
+
+
+class Session(socketserver.StreamRequestHandler):
+    """One connection per agent session."""
+
+    def handle(self) -> None:
+        n = None
+        try:
+            for line in self.rfile:
+                try:
+                    req = json.loads(line)
+                    if req["op"] == "create" and n is None:
+                        key = req.get("key", "")
+                        n = SCREENS.take_back(key) or SCREENS.create(req.get("label", "agent"), key)
+                        reply = {"n": n, "display": display(n), "xauthority": xauth_file(), "vnc": vnc_socket(n)}
+                    elif req["op"] == "run" and n is not None:
+                        unit = req.get("unit") or new_unit(n)
+                        in_screen(n, *req["argv"], cwd=req.get("cwd"), unit=unit, app=True)
+                        reply = {"ok": True}
+                    elif req["op"] == "list":
+                        reply = {"screens": {str(k): v for k, v in sorted(SCREENS.live.items())}}
+                    else:
+                        reply = {"error": f"bad request {req['op']}"}
+                except Exception as e:  # noqa: BLE001 - report to the caller and keep the session
+                    reply = {"error": str(e)}
+                self.wfile.write((json.dumps(reply) + "\n").encode())
+        finally:
+            if n is not None:
+                SCREENS.release(n)
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def listener() -> Server:
+    """The server on the control socket: the one from systemd, or a new one."""
+    if os.environ.get("LISTEN_FDS") == "1" and os.environ.get("LISTEN_PID") == str(os.getpid()):
+        # systemd keeps this socket for the next start of the daemon. Do not delete it.
+        server = Server(ctl(), Session, bind_and_activate=False)
+        server.socket.close()
+        server.socket = socket.socket(fileno=LISTEN_FD)
+        return server
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(ctl())
+    server = Server(ctl(), Session)
+    os.chmod(ctl(), 0o600)
+    return server
+
+
+def clean_up() -> None:
+    """Removes the screens of a daemon that ran before. Their sessions are gone."""
+    # Only these numbers, because xvfb-run and other users have displays above :100 too.
+    # Each screen has <N>.auth from before its start until its end.
+    old = {int(os.path.basename(path)[:-5]): "" for path in glob.glob(f"{DIR}/[0-9]*.auth")}
+    for path in glob.glob(f"{DIR}/by-key/*"):
+        with open(path) as f:
+            number = re.fullmatch(r":(1\d\d)", f.read().strip())
+        if number:  # a full disk can leave an empty file
+            old[int(number[1])] = os.path.basename(path).partition(".")[0]
+    for n, key in old.items():
+        sweep(n, key)
+    subprocess.run(["systemctl", "--user", "stop", "agentic-screen-*.slice"], check=False, capture_output=True)
+    for n in old:
+        remove_x_files(n)
+    shutil.rmtree(f"{DIR}/by-key", ignore_errors=True)
+    for path in glob.glob(f"{DIR}/[0-9]*.vnc") + glob.glob(f"{DIR}/[0-9]*.auth*") + glob.glob(f"{xauth_file()}*"):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+    shutil.rmtree(f"{HOME}/.cache/agentic-screens", ignore_errors=True)  # their browser profiles
+
+
+def daemon() -> None:
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    SCREENS.keep = float(os.environ.get("AGENTIC_SCREEN_KEEP") or KEEP)
+    with listener() as server:
+        clean_up()  # before the first request, which waits in the socket until now
+        server.serve_forever()
+
+
+def request(conn: socket.socket, msg: dict) -> dict:
+    conn.sendall((json.dumps(msg) + "\n").encode())
+    return json.loads(conn.makefile().readline())
+
+
+def connect() -> socket.socket:
+    conn = socket.socket(socket.AF_UNIX)
+    try:
+        conn.connect(ctl())
+    except OSError as e:
+        conn.close()
+        hint = "Run: systemctl --user start fedora-agentic-screend.socket"
+        sys.exit(f"the screen service does not answer on {ctl()} ({e.strerror}). {hint}")
+    return conn
+
+
+def watch(n: int) -> None:
+    if not os.path.exists(vnc_socket(n)):
+        sys.exit(f"there is no screen {n}")
+    port = 5800 + n  # screen 101 gets port 5901 on your computer
+    user = pwd.getpwuid(os.getuid()).pw_name
+    print(f"ssh -N -L {port}:{vnc_socket(n)} {user}@{os.uname().nodename}")
+    print(f"vncviewer localhost:{port}        # TigerVNC on your computer")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if args == ["daemon"]:
+        daemon()
+    elif args == ["list"]:
+        with connect() as conn:
+            for n, label in request(conn, {"op": "list"})["screens"].items():
+                print(f"{n}\t{display(int(n))}\t{label}")
+    elif len(args) == 2 and args[0] == "watch" and args[1].isdecimal():
+        watch(int(args[1]))
+    elif args == ["hold"]:
+        with connect() as conn:
+            reply = request(conn, {"op": "create", "label": "manual test"})
+            if "error" in reply:
+                sys.exit(reply["error"])
+            print(reply, flush=True)
+            try:
+                input("Holding the screen. Press Enter or Ctrl+C to release it. ")
+            except EOFError:
+                sys.exit("agentic-screen hold: standard input closed")
+            except KeyboardInterrupt:
+                sys.exit(130)
+    else:
+        print(__doc__.split("\n\n")[-1], file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

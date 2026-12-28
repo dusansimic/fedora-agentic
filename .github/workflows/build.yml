@@ -74,6 +74,9 @@ jobs:
       - name: Lint
         run: mise run lint
 
+      - name: Unit tests
+        run: mise run test:unit
+
       - name: Prepare names and tags
         id: prep
         env:

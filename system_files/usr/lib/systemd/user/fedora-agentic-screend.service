@@ -1,0 +1,10 @@
+# Creates a private screen for each agent session. See /usr/bin/agentic-screen.
+# The daemon owns live screens, so nothing stops it when it is idle.
+[Unit]
+Description=Agent screens daemon (agentic-screen)
+ConditionUser=!root
+
+[Service]
+ExecStart=/usr/bin/agentic-screen daemon
+Restart=on-failure
+RestartSec=5

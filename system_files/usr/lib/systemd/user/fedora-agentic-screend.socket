@@ -1,0 +1,11 @@
+[Unit]
+Description=Agent screens control socket
+ConditionUser=!root
+
+[Socket]
+ListenStream=%t/agentic-screens/ctl.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
