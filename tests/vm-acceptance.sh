@@ -273,9 +273,18 @@ t_selinux() {
 	echo "$lbl"
 	[[ "$lbl" == *ssh_home_t* ]]
 	[[ "$(admin getenforce)" == Enforcing ]]
-	out="$(admin 'sudo ausearch -m avc,user_avc -ts boot 2>&1')" || rc=$?
+	# --input-logs: without it, ausearch reads the empty stdin of ssh and finds nothing.
+	out="$(admin 'sudo ausearch --input-logs -m avc,user_avc -ts boot 2>&1')" || rc=$?
 	echo "ausearch rc=$rc: $out"
-	((rc == 1)) && [[ "$out" == *"no matches"* ]]
+	if ((rc == 1)); then
+		[[ "$out" == *"no matches"* ]]
+		return
+	fi
+	((rc == 0)) || return 1
+	# A system service calls chcon at each boot and gets this harmless denial.
+	out="$(grep -E '^type=(USER_)?AVC' <<<"$out" | grep -vE 'denied  \{ mac_admin \} .* comm="chcon"' || true)"
+	echo "denials: [$out]"
+	[[ -z "$out" ]]
 }
 
 # D9: root file system is ext4.
@@ -417,6 +426,268 @@ t_update_reboot() {
 	vm erin 'test -e ~/.local/state/fedora-agentic/bootstrapped'
 }
 
+# --- Agent screens ---------------------------------------------------------
+# One agent session is a user unit that holds a desktop-mcp server (tests/lib/mcp-client.py).
+# screen_lib goes in front of each remote script.
+screen_lib='set -euo pipefail
+dir=$XDG_RUNTIME_DIR/agentic-screens
+# session NAME KEY: start a session, if it does not run.
+session() {
+	systemctl --user is-active --quiet "vmtest-$1" ||
+		systemd-run --user --quiet --collect --unit="vmtest-$1" -E "CLAUDE_CODE_SESSION_ID=$2" \
+			/usr/bin/python3 "$HOME/mcp-client.py" hold "$XDG_RUNTIME_DIR/vmtest-$1.sock"
+}
+session_end() { systemctl --user stop "vmtest-$1"; }
+# mcp NAME TOOL [ARGUMENTS]
+mcp() { python3 "$HOME/mcp-client.py" call "$XDG_RUNTIME_DIR/vmtest-$1.sock" "${@:2}"; }
+# screen_of NAME: the display number. The first call of a session creates the screen.
+screen_of() {
+	local info
+	info="$(mcp "$1" screen_info)"
+	sed -n "s/^Private screen: DISPLAY=:\([0-9]*\) .*/\1/p" <<<"$info" | grep .
+}
+# wait_window NAME TITLE
+wait_window() {
+	local i
+	for i in $(seq 1 100); do
+		if grep -q -- "$2" <<<"$(mcp "$1" windows)"; then return 0; fi
+		sleep 0.2
+	done
+	mcp "$1" windows
+	return 1
+}
+# listed N: the daemon still has screen N.
+listed() { grep -q "^$1[[:space:]]" <<<"$(agentic-screen list)"; }
+# connect SOCKET
+connect() { python3 -c "import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])" "$1"; }'
+
+# remote USER [LINE...]: run screen_lib, the LINEs and stdin as a bash script of USER.
+# bash -s also works for a user with another login shell.
+remote() {
+	local user="$1"
+	shift
+	{
+		printf '%s\n' "$screen_lib" "$@"
+		cat
+	} | vm "$user" bash -s
+}
+mcp_client() { vm "$1" 'cat >mcp-client.py' <tests/lib/mcp-client.py; }
+# erin_screen: "N UID" of the first session of erin.
+erin_screen() {
+	remote erin <<'EOF'
+session s1 vmtest-erin-1
+n="$(screen_of s1)"
+echo "$n $(id -u)"
+EOF
+}
+
+t_screen_two() {
+	mcp_client erin
+	remote erin <<'EOF'
+session s1 vmtest-erin-1
+session s2 vmtest-erin-2
+n1="$(screen_of s1)"
+n2="$(screen_of s2)"
+echo "screens: $n1 $n2"
+[[ "$n1" != "$n2" ]]
+mcp s1 launch '{"command": "xterm -T vmtest-one -e sleep 3000"}'
+wait_window s1 vmtest-one
+other="$(mcp s2 windows)"
+echo "windows of the second screen: $other"
+[[ "$other" != *vmtest-one* ]]
+grep '^image: png' <<<"$(mcp s1 screenshot)"
+mcp s1 click '{"x": 5, "y": 5}'
+# The shell of a session gets the display of that session.
+[[ "$(CLAUDE_CODE_SESSION_ID=vmtest-erin-2 bash -c 'echo "${DISPLAY-unset}"')" == ":$n2" ]]
+EOF
+}
+
+t_screen_users() {
+	local info n uid
+	info="$(erin_screen)"
+	read -r n uid <<<"$info"
+	mcp_client bob
+	# The same commands work for erin, so a failure for bob is not a missing file.
+	remote erin <<'EOF'
+n="$(screen_of s1)"
+DISPLAY=":$n" XAUTHORITY="$dir/xauth" xdpyinfo >/dev/null
+connect "$dir/$n.vnc"
+connect "$dir/ctl.sock"
+EOF
+	remote bob "n=$n other=/run/user/$uid/agentic-screens" <<'EOF'
+session b1 vmtest-bob-1
+mine="$(screen_of b1)"
+echo "screens: erin $n, bob $mine"
+[[ "$mine" != "$n" ]]
+DISPLAY=":$mine" XAUTHORITY="$dir/xauth" xdpyinfo >/dev/null
+if out="$(DISPLAY=":$n" XAUTHORITY="$dir/xauth" xdpyinfo 2>&1)"; then
+	echo "bob opened the display of erin"
+	exit 1
+fi
+echo "$out"
+grep -q 'Authorization required' <<<"$out"
+for f in "$other/$n.vnc" "$other/ctl.sock"; do
+	if out="$(connect "$f" 2>&1)"; then
+		echo "bob opened $f"
+		exit 1
+	fi
+	grep PermissionError <<<"$out"
+done
+if cat "$other/xauth" >/dev/null 2>&1; then
+	echo "bob can read the cookies of erin"
+	exit 1
+fi
+session_end b1
+EOF
+}
+
+t_screen_vnc() {
+	local info n uid banner="" pid i
+	info="$(erin_screen)"
+	read -r n uid <<<"$info"
+	ssh "${ssh_base[@]}" -i "$vm_dir/id_user" -o ExitOnForwardFailure=yes -N \
+		-L "127.0.0.1:$VNC_PORT:/run/user/$uid/agentic-screens/$n.vnc" erin@127.0.0.1 &
+	pid=$!
+	# The check runs in a subshell. Expand now: the variable is gone when the trap runs.
+	# shellcheck disable=SC2064
+	trap "kill $pid 2>/dev/null || true" EXIT
+	for i in $(seq 1 50); do
+		banner="$(timeout 5 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" && head -c 11 <&3' _ "$VNC_PORT" 2>/dev/null || true)"
+		[[ -n "$banner" ]] && break
+		sleep 0.2
+	done
+	echo "try $i: banner: $banner"
+	[[ "$banner" == "RFB 003.008" ]]
+}
+
+# Sandbox proof: each renderer has a seccomp filter (mode 2) and its own PID namespace
+# (NSpid shows two or more PIDs). All of the browser stays in the slice of the screen,
+# so that the memory limit applies to it.
+t_screen_chromium() {
+	remote erin <<'EOF'
+session s1 vmtest-erin-1
+n="$(screen_of s1)"
+# Chromium can move itself to its own systemd scope. That needs a running user bus.
+systemctl --user start dbus.service
+echo '<title>vmtest-page</title>' >~/vmtest.html
+mcp s1 open_url "{\"url\": \"file://$HOME/vmtest.html\"}"
+wait_window s1 vmtest-page
+sleep 5
+renderers="$(pgrep -u "$USER" -f -- '--type=renderer')"
+for p in $renderers; do
+	echo "renderer $p:"
+	grep -E '^(Seccomp|NSpid):' "/proc/$p/status"
+	grep -qx $'Seccomp:\t2' "/proc/$p/status"
+	[[ "$(awk '/^NSpid:/ { print NF - 1 }' "/proc/$p/status")" -ge 2 ]]
+done
+if pgrep -u "$USER" -af -- '--no-sandbox|--disable-setuid-sandbox|--disable-seccomp'; then
+	echo "Chromium runs with its sandbox off"
+	exit 1
+fi
+pgrep -u "$USER" -f -- "--user-data-dir=$HOME/.cache/agentic-screens/$n/chromium" >/dev/null
+for p in $(pgrep -u "$USER" -f chromium); do
+	cgroup="$(cat "/proc/$p/cgroup" 2>/dev/null)" || continue # it ended just now
+	if [[ "$cgroup" != *"/agentic-screen-$n.slice/"* ]]; then
+		echo "process $p is not in the slice of screen $n: $cgroup"
+		exit 1
+	fi
+done
+EOF
+}
+
+t_screen_back() {
+	remote erin <<'EOF'
+session s1 vmtest-erin-1
+n="$(screen_of s1)"
+grep -q vmtest-one <<<"$(mcp s1 windows)"
+session_end s1
+for i in $(seq 1 50); do
+	[[ -e "$dir/by-key/vmtest-erin-1.$n" ]] && break
+	sleep 0.2
+done
+[[ -e "$dir/by-key/vmtest-erin-1.$n" && ! -e "$dir/by-key/vmtest-erin-1" ]]
+# While the screen waits, shell commands of the session do not use it.
+[[ "$(CLAUDE_CODE_SESSION_ID=vmtest-erin-1 bash -c 'echo "${DISPLAY-unset}"')" == unset ]]
+sleep 3
+listed "$n"
+DISPLAY=":$n" XAUTHORITY="$dir/xauth" xdpyinfo >/dev/null
+session s1 vmtest-erin-1
+back="$(screen_of s1)"
+echo "screen before: $n, after: $back"
+[[ "$back" == "$n" ]]
+grep -q vmtest-one <<<"$(mcp s1 windows)"
+[[ -e "$dir/by-key/vmtest-erin-1" && ! -e "$dir/by-key/vmtest-erin-1.$n" ]]
+EOF
+}
+
+t_screen_expires() {
+	remote erin <<'EOF'
+session_end s1
+session_end s2
+mkdir -p ~/.config/systemd/user/fedora-agentic-screend.service.d
+printf '[Service]\nEnvironment=AGENTIC_SCREEN_KEEP=5\n' \
+	>~/.config/systemd/user/fedora-agentic-screend.service.d/vmtest.conf
+systemctl --user daemon-reload
+systemctl --user restart fedora-agentic-screend.service # this removes all screens of erin
+session s3 vmtest-erin-3
+n="$(screen_of s3)"
+mcp s3 open_url '{"url": "about:blank"}'
+sleep 3
+profile=$HOME/.cache/agentic-screens/$n
+[[ -S "$dir/$n.vnc" && -f "$dir/$n.auth" && -d "$profile/chromium" ]]
+session_end s3
+sleep 1
+listed "$n"
+for i in $(seq 1 60); do
+	listed "$n" || break
+	sleep 0.5
+done
+if listed "$n"; then
+	echo "screen $n is still there"
+	exit 1
+fi
+for f in "$dir/$n.vnc" "$dir/$n.auth" "$dir"/by-key/vmtest-erin-3* "$profile" "/tmp/.X11-unix/X$n" "/tmp/.X$n-lock"; do
+	if [[ -e "$f" ]]; then
+		echo "left over: $f"
+		exit 1
+	fi
+done
+if systemctl --user is-active --quiet "agentic-screen-$n.slice"; then
+	echo "the slice of screen $n is active"
+	exit 1
+fi
+if pgrep -u "$USER" -af 'Xvnc|openbox|chromium'; then
+	echo "screen processes are left"
+	exit 1
+fi
+EOF
+}
+
+t_screen_units() {
+	local out u
+	out="$(admin 'systemctl --failed --no-legend')"
+	echo "system: [$out]"
+	[[ -z "$out" ]]
+	for u in erin bob; do
+		out="$(vm "$u" 'systemctl --user --failed --no-legend')"
+		echo "$u: [$out]"
+		[[ -z "$out" ]]
+	done
+}
+
+# Ends the sessions of the tests and restores the daemon. Runs also after a failed check.
+screen_cleanup() {
+	local u
+	for u in erin bob; do
+		remote "$u" >/dev/null 2>&1 <<'EOF' || true
+systemctl --user stop 'vmtest-*' || true
+rm -rf ~/.config/systemd/user/fedora-agentic-screend.service.d ~/mcp-client.py ~/vmtest.html
+systemctl --user daemon-reload
+systemctl --user try-restart fedora-agentic-screend.service
+EOF
+	done
+}
+
 check "1 booted image is ours" t_image
 check "1b first-boot unit staged a verified image" t_firstboot_sig
 check "1c system running (no failed units)" t_running
@@ -437,6 +708,15 @@ check "10 libvirt VM + docker container: erin" t_virt
 check "10b docker -p binds 127.0.0.1 by default" t_docker_bind
 check "10c --admin user has passwordless sudo, group wheel" t_admin
 check "11 bootc upgrade --check" t_upgrade
+check "S1 two sessions of erin: two screens, separate windows" t_screen_two
+check "S2 bob: own screen, no access to the screen of erin" t_screen_users
+check "S3 ssh -L reaches the VNC socket" t_screen_vnc
+check "S4 Chromium opens with its sandbox on" t_screen_chromium
+check "S5 closed session keeps its screen and takes it back" t_screen_back
+check "S6 AGENTIC_SCREEN_KEEP: the screen and its files go away" t_screen_expires
+check "S7 no failed units after the screen checks" t_screen_units
+screen_cleanup
+# T1 reads all AVC denials since boot, so it also covers the screen checks above.
 check "T1 authorized_keys ssh_home_t, enforcing, no AVC" t_selinux
 check "D9 root file system is ext4" t_ext4
 check "D10 swap partition, zswap Y, no zram" t_swap

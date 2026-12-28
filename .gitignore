@@ -5,3 +5,4 @@ cosign.key
 *.qcow2.xz
 *.iso
 .env
+__pycache__/

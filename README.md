@@ -32,12 +32,17 @@ You install a host with the Fedora netinst ISO and a Kickstart file.
 | gcc, g++, make, pkgconf | RPM (Fedora) | |
 | node (lts), uv, claude, codex | mise, system scope | In `/usr/share/mise/installs`. |
 | gh, fj (Forgejo) | mise, system scope | Both use `latest`. |
+| Xvnc (TigerVNC), Openbox, xterm, xdotool, small X tools, Mesa | RPM (Fedora) | A private screen for each agent session. See [Agent screens](#agent-screens). |
+| Chromium, DejaVu and Noto Color Emoji fonts | RPM (Fedora) | The browser of the agent screens. |
 
 The image has no ZFS and no Cockpit.
 
 Other settings in the image:
 
-- The default target is `multi-user.target` (no graphical session).
+- The default target is `multi-user.target` (no graphical session). Agent screens are virtual displays.
+- `fedora-agentic-screend.socket` is on for all users except root. No screen runs until an agent asks for one.
+- Claude Code and Codex get system settings for agent screens (`/etc/claude-code/`, `/etc/codex/config.toml`).
+  Codex shell snapshots are off.
 - sshd allows keys only and no root login (`PermitRootLogin no`, `PasswordAuthentication no`).
 - sshd sets `BASH_ENV`, so non-interactive SSH commands find the mise tools.
 - `fwupd-refresh.timer` is on. It refreshes the list of firmware updates. It installs nothing.
@@ -285,6 +290,7 @@ The task also:
 
 - creates a minimal `~/.config/mise/config.toml` when you have none,
 - enables `podman.socket` for your user,
+- registers the `desktop` MCP server for Claude Code (see [Agent screens](#agent-screens)),
 - writes a marker, so the login hint stops.
 
 Open a new shell after the task.
@@ -314,6 +320,66 @@ Use tmux. A session survives a lost SSH connection.
 tmux new -s work     # start
 tmux attach -t work  # come back
 ```
+
+### Agent screens
+
+Each Claude Code or Codex session can get its own virtual X screen (1440x900).
+The screen starts when the agent first needs it.
+The agent sees and controls only this screen, through the MCP server `desktop`.
+Shell commands of the session get the `DISPLAY` of the screen, so `pnpm dev:desktop` opens there.
+Headless browsers do not need a screen.
+
+Setup:
+
+- Codex: nothing to do.
+- Claude Code: run `mise run agentic:bootstrap`, then start a new session.
+  **If you ran the task before the image had agent screens, run it again.**
+
+#### Watch a screen
+
+You can watch a screen and take control with a VNC viewer on your computer (for example TigerVNC).
+On the host, list the screens and get the commands:
+
+```sh
+agentic-screen list
+agentic-screen watch 101
+```
+
+Then run the two printed commands on your computer. For example:
+
+```sh
+ssh -N -L 5901:/run/user/1000/agentic-screens/101.vnc erin@agent1
+vncviewer localhost:5901
+```
+
+You can also ask the agent. Its tool `screen_info` gives the same commands.
+The host opens no VNC port. The screen is a Unix socket that only your user can open, so SSH protects it.
+The VNC connection has no password.
+While the tunnel is open, other users of your computer can connect to its local port.
+
+To sign in to a website, do it yourself on the screen. Do not give a password to the agent in the chat.
+
+#### Lifetime and limits
+
+- When a session ends, its screen and apps wait 30 minutes. The same session gets the screen back.
+- At most 3 screens of a user wait at the same time. After that, the oldest one stops.
+- When a screen stops, its apps and its browser profile (with the logins) are deleted.
+- Each screen has a limit of 6 GB of memory and 1 GB of swap.
+- One user can have 20 screens. All users of the host share the display numbers `:101` to `:199`.
+
+To change the wait time, set it in seconds in a drop-in of the user service:
+
+```sh
+systemctl --user edit fedora-agentic-screend.service
+```
+
+```ini
+[Service]
+Environment=AGENTIC_SCREEN_KEEP=7200
+```
+
+Then run `systemctl --user restart fedora-agentic-screend.service`. This stops all your screens.
+The service log is in `journalctl --user -u fedora-agentic-screend`.
 
 ### Forge CLI logins
 
@@ -365,7 +431,7 @@ system_files/          copied to / in the image
 keys/cosign.pub        public signing key (maintainer adds it)
 kickstart/             Kickstart template and README
 scripts/               channel.sh, ports.sh, render-kickstart.sh, vm.sh
-tests/                 container-smoke.sh + smoke.d/, kickstart-render.sh, vm-acceptance.sh
+tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, vm-acceptance.sh
 .github/workflows/     CI build, test, push, sign
 ```
 
@@ -376,7 +442,8 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 | Task | Action |
 | --- | --- |
 | `build [tag] [--channel stable\|latest]` | Build the image as `localhost/fedora-agentic:<dir-name>` (`<dir-name>-latest` for `latest`). |
-| `lint` | shellcheck, shfmt, hadolint, [arbitre](https://arbitre.jdx.dev), taplo, and the Kickstart render test with `ksvalidator`. |
+| `lint` | shellcheck, shfmt, ruff, hadolint, [arbitre](https://arbitre.jdx.dev), taplo, and the Kickstart render test with `ksvalidator`. |
+| `test:unit` | Python unit tests in `tests/unit/`. They need no X, systemd or root. |
 | `test:smoke [tag] [--channel stable\|latest]` | Run `tests/container-smoke.sh` in the local image. |
 | `test:kickstart` | Test `scripts/render-kickstart.sh` (no root, no network). |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
@@ -392,6 +459,8 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 
 The VM test installs the image the same way as a real host.
 It uses the real Kickstart file with `SIGNED=1`, so it tests the signed install too.
+It also tests the agent screens: two sessions, two users, the SSH tunnel, the Chromium sandbox,
+the wait time and SELinux. `tests/lib/mcp-client.py` calls the desktop tools in the VM.
 
 ```sh
 mise run build && mise run test:smoke
@@ -406,7 +475,8 @@ mise run vm:down
 - `vm:up` downloads the installer files once. They are 1.2 GB in `.state/installer/`.
   `vm:down --purge` keeps this cache.
 - The VM uses these ports from `.state/ports.env`:
-  `REGISTRY_PORT` (base), `VM_SSH_PORT` (base + 1) and `HTTP_PORT` (base + 2).
+  `REGISTRY_PORT` (base), `VM_SSH_PORT` (base + 1), `HTTP_PORT` (base + 2) and
+  `VNC_PORT` (base + 3, the local end of the SSH tunnel to a screen).
 
 ### Add a package
 
@@ -456,7 +526,7 @@ File: `.github/workflows/build.yml`.
   daily at 10:05 UTC, and manual run.
 - A matrix builds the two channels, `stable` and `latest`, in separate jobs.
   A failed `latest` job (Rawhide) does not stop `stable`.
-- Every run does lint, build, a check of the image version, and smoke tests.
+- Every run does lint, unit tests, build, a check of the image version, and smoke tests.
   The version comes from `VERSION_ID` in the image. For `stable`, it must be `STABLE_VERSION`.
 - Only runs on `main` outside pull requests publish and sign.
   They publish only when both `keys/cosign.pub` and `SIGNING_SECRET` exist.
@@ -471,6 +541,17 @@ File: `.github/workflows/build.yml`.
 - Real hardware, real VPN logins and T3 Code are not covered by automated tests. Test them by hand.
   The VM tests use one virtual UEFI machine.
 - The image is for x86_64 only. The Docker repo check uses x86_64.
+- Agents of one user share access. One agent can open the screen of another agent of the same user.
+  Separate screens prevent accidents, not attacks. For real isolation, use separate users.
+- The image adds one SELinux rule, so that `ssh -L` can reach the VNC socket of a screen.
+  A host with its own `semodule` changes keeps its own policy after an update. Install the rule there by hand:
+  `sudo semodule -i /usr/share/selinux/packages/fedora-agentic-screens.cil`.
+- Automatic tests do not cover GPU rendering on agent screens. Test it by hand on real hardware.
+- In the Codex sandbox modes `read-only` and `workspace-write`, shell commands cannot connect to a screen.
+  The agent must use the `launch` tool.
+- Your own `developer_instructions` in `~/.codex/config.toml` replace the system text about screens.
+  The tools still work.
+- The system settings of Claude Code set `BASH_ENV`. Your own value in the Claude settings has no effect.
 - Rawhide (`latest`) can break at any time.
 - The docker.com repo can lag a new Fedora release.
   `35-docker.sh` then falls back to the repo of an older release (at most two back) and prints a warning.

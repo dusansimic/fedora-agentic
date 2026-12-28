@@ -1,0 +1,4 @@
+; "ssh -L" to the VNC socket of an agent screen. Xvnc runs as xserver_t. The Fedora policy
+; lets sshd connect to the sockets of normal user processes, but not to xserver_t.
+; File permissions still apply: sshd connects as the user who logged in.
+(allow sshd_session_t xserver_t (unix_stream_socket (connectto)))

@@ -8,6 +8,7 @@ shfmt = "3.15.0"
 arbitre = "3.0.0"
 hadolint = "2.16.1"
 taplo = "0.10.0"
+ruff = "0.17.8"
 jq = "1.8.2"
 # ksvalidator checks the rendered Kickstart files. uv runs the pipx package.
 uv = "0.13.14"
@@ -62,14 +63,33 @@ _GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
 '''
 
 [tasks.lint]
-description = "shellcheck, shfmt, hadolint, arbitre, taplo, Kickstart render test"
+description = "shellcheck, shfmt, ruff, hadolint, arbitre, taplo, Kickstart render test"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-mapfile -t sh < <(find build_files tests scripts system_files -type f \( -name '*.sh' -o -name '*.bash' -o -path '*/usr/libexec/*' -o -path '*/usr/bin/*' \) 2>/dev/null)
+# Select files by their first line: many scripts have no suffix.
+re_py='^#!.*[/ ]python[0-9.]*( |$)'
+re_sh='^#!.*[/ ](ba|da)?sh( |$)'
+sh=()
+py=()
+while IFS= read -r -d '' f; do
+  first=""
+  IFS= read -r first <"$f" || true
+  if [[ "$first" =~ $re_py ]]; then
+    py+=("$f")
+  elif [[ "$first" =~ $re_sh || "$f" == *.sh || "$f" == *.bash ]]; then
+    sh+=("$f")
+  elif [[ "$f" == tests/*.py ]]; then
+    py+=("$f")
+  fi
+done < <(find build_files tests scripts system_files -type f -print0)
 if [[ -n "${sh[*]:-}" ]]; then
   shellcheck "${sh[@]}"
   shfmt -d -i 0 -ci "${sh[@]}"
+fi
+if [[ -n "${py[*]:-}" ]]; then
+  ruff check "${py[@]}"
+  ruff format --check "${py[@]}"
 fi
 hadolint Containerfile
 if compgen -G ".github/workflows/*.y*ml" >/dev/null; then arbitre; fi
@@ -78,6 +98,11 @@ taplo check mise.toml
 command -v ksvalidator >/dev/null || { echo 'ksvalidator not found' >&2; exit 1; }
 tests/kickstart-render.sh >/dev/null
 '''
+
+[tasks."test:unit"]
+description = "Python unit tests in tests/unit (no X, systemd or root)"
+env = { PYTHONDONTWRITEBYTECODE = "1" }
+run = "python3 -m unittest discover -s tests/unit"
 
 [tasks."test:smoke"]
 description = "Run tests/container-smoke.sh against the local image"
