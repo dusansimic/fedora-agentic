@@ -151,11 +151,15 @@ description = "Test scripts/render-kickstart.sh (host only, no root, no network)
 run = "tests/kickstart-render.sh"
 
 [tasks."test:iso"]
-description = "Test the install screen and the values of the iso task (host only, no root, no network)"
+description = "Test the text install screen and the values of the iso task (host only, no root, no network)"
 run = ["tests/ask.sh", "tests/iso-args.sh"]
 
+[tasks."test:gui"]
+description = "Test the install window and its launcher in a Fedora container (podman, no VM, no root)"
+run = "tests/gui.sh"
+
 [tasks.iso]
-description = "Build an installer ISO. It asks for the hostname and the disk at the install (see kickstart/README.md)"
+description = "Build an installer ISO. At the install, a window (or a text screen) asks for hostname and disk"
 interactive = true
 quiet = true
 usage = '''
@@ -205,7 +209,7 @@ exec scripts/vm.sh refuse ${usage_tag:+"$usage_tag"} --channel "${usage_channel:
 '''
 
 [tasks."vm:iso"]
-description = "Like vm:up, but install with the installer ISO and type the answers on its screen"
+description = "Like vm:up, but install with the installer ISO through its window"
 usage = '''
 arg "[tag]" help="Image tag" default=""
 flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
@@ -217,7 +221,7 @@ exec scripts/vm.sh iso-up ${usage_tag:+"$usage_tag"} --channel "${usage_channel:
 '''
 
 [tasks."vm:iso-keys"]
-description = "Install an ISO with FAKE VPN keys and test the failing join (own disks, removed at the end)"
+description = "Install an ISO with FAKE VPN keys through the text screen, test the failing join (own disks)"
 usage = '''
 arg "[tag]" help="Image tag" default=""
 flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
@@ -226,6 +230,18 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 exec scripts/vm.sh iso-keys ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
+'''
+
+[tasks."vm:iso-fallback"]
+description = "Start the ISO without a display driver: the text screen must open (no install, own disks)"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec scripts/vm.sh iso-fallback ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
 '''
 
 [tasks."vm:ssh"]

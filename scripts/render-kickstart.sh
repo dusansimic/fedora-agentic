@@ -34,6 +34,14 @@ if [[ "$ask" == 1 ]]; then
 	[[ -z "${DISK:-}" ]] || die "DISK must be empty with ASK_AT_INSTALL=1: the install screen asks for the disk"
 	[[ -z "${INSTALL_HOSTNAME:-}" ]] || die "INSTALL_HOSTNAME must be empty with ASK_AT_INSTALL=1: the install screen asks for it"
 fi
+# The files of the install screen: the rules and the text screen, the window, and
+# the program that selects one of the two.
+screen_files=(ask.sh gui.py launch.sh)
+if [[ "$ask" == 1 ]]; then
+	for f in "${screen_files[@]}"; do
+		[[ -f "kickstart/$f" && -r "kickstart/$f" && -s "kickstart/$f" ]] || die "install screen file is missing or empty: kickstart/$f"
+	done
+fi
 
 # --- Host name
 host="${INSTALL_HOSTNAME:-fedora-agentic}"
@@ -204,13 +212,13 @@ post_body="${post_body%"$nl"}"
 [[ -n "$pre_body" ]] || pre_body=":"
 [[ -n "$post_body" ]] || post_body=":"
 
-# --- Host name and disk lines, and the install screen (kickstart/ask.sh)
+# --- Host name and disk lines, and the install screen
 network_line="network --bootproto=dhcp --activate --hostname=$host"
 disk_line="ignoredisk --only-use=$disk"
 ask_section=""
 out_name="$host"
 if [[ "$ask" == 1 ]]; then
-	# ask.sh writes these files before Anaconda reads the command section.
+	# The install screen writes these files before Anaconda reads the command section.
 	network_line="%include /tmp/fa-network.ks"
 	disk_line="%include /tmp/fa-disk.ks"
 	out_name=installer
@@ -233,16 +241,34 @@ if [[ "$ask" == 1 ]]; then
 	ask_value NETBIRD_URL "$netbird_url"
 	ask_value TAILSCALE "$tailscale"
 
+	# All files are base64, so no line of them can end the section or look like a token.
+	ask_files=""
+	for f in "${screen_files[@]}"; do
+		ask_files+="put_app $f $(base64 <"kickstart/$f" | tr -d '\n')$nl"
+	done
+
 	read -r -d '' ask_head <<'HEAD' || true
 # A kernel argument "name=value" arrives here as an environment variable. Drop all
-# FA_ASK_ names, so no argument can set a value or a test override of ask.sh.
+# FA_ASK_ names, so no argument can set a value or a test override of the screen.
 unset "${!FA_ASK_@}"
+set -eo pipefail
 # The installer has no base64 command, but it has Python.
 val() { printf '%s' "$1" | python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))'; }
 HEAD
+	read -r -d '' ask_dir <<'DIR' || true
+export "${!FA_ASK_@}"
+fa_dir=/run/fa-install
+(umask 077 && mkdir -p "$fa_dir")
+chmod 700 "$fa_dir"
+# put_app NAME BASE64
+put_app() {
+	(umask 077 && val "$2" >"$fa_dir/$1")
+	chmod 700 "$fa_dir/$1"
+}
+DIR
 	ask_section="$nl$nl# The install screen. It asks for the host name and the disk, and writes the files of"
 	ask_section+="$nl# the two include lines above.$nl%pre --interpreter /bin/bash --erroronfail$nl"
-	ask_section+="$ask_head$nl$ask_values$(<kickstart/ask.sh)$nl%end"
+	ask_section+="$ask_head$nl$ask_values$ask_dir$nl${ask_files}exec bash \"\$fa_dir/launch.sh\"$nl%end"
 fi
 
 # --- Fill the template

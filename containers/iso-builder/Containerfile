@@ -6,7 +6,8 @@ FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION}
 
 # No version pins: the tools must match the Fedora release of the netinst ISO.
 # lorax gives mkksiso. distribution-gpg-keys gives the Fedora release key.
+# squashfs-tools reads the file list of the installer (images/install.img).
 # hadolint ignore=DL3041
 RUN dnf -y install --setopt=install_weak_deps=False \
-		curl distribution-gpg-keys gnupg2 isomd5sum lorax mtools util-linux xorriso \
+		curl distribution-gpg-keys gnupg2 isomd5sum lorax mtools squashfs-tools util-linux xorriso \
 	&& dnf clean all

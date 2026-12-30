@@ -4,8 +4,12 @@
 #   registry [TAG] [--channel C]  start registry:2 on 127.0.0.1:$REGISTRY_PORT, push and sign the image
 #   up [TAG] [--channel C]        install the image with Anaconda in a VM, boot it, wait for SSH
 #   refuse [TAG] [--channel C]    install an UNSIGNED image: the installer must refuse it (own disk files)
-#   iso-up [TAG] [--channel C]    like up, but with the installer ISO: type the answers on its screen
-#   iso-keys [TAG] [--channel C]  install an ISO with FAKE VPN keys, test the failing join (own disk files)
+#   iso-up [TAG] [--channel C]    like up, but with the installer ISO: use its install window
+#   iso-keys [TAG] [--channel C]  install an ISO with FAKE VPN keys through the text screen,
+#                                 test the failing join (own disk files)
+#   iso-fallback [TAG] [--channel C]
+#                                 start the ISO without a display driver: the text screen must
+#                                 open (no install, own disk files)
 #   ssh [CMD...]                  ssh into the VM as alice
 #   push-signed IMAGE TAG         push a local IMAGE to the test registry as fedora-agentic:TAG, sign it
 #   push-unsigned IMAGE TAG       the same, without the signature
@@ -217,6 +221,8 @@ stop_http() {
 # qdir is the directory with the disks of the VM that is used now.
 qdir="$vm_dir"
 
+ssh_forward=",hostfwd=tcp:127.0.0.1:${VM_SSH_PORT}-:22"
+
 # qemu_common LOGFILE: set the array qemu_args (disks, UEFI, network). The serial port goes to a file.
 # disk.qcow2 is the install target, data.img is the data disk. An ISO install also has
 # an empty decoy disk in front: then the target is vdc, not the first disk.
@@ -232,7 +238,7 @@ qemu_common() {
 		-drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/ovmf/OVMF_CODE.fd
 		-drive "if=pflash,format=raw,file=$qdir/vars.fd"
 		"${disks[@]}"
-		-netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${VM_SSH_PORT}-:22"
+		-netdev "user,id=n0$ssh_forward"
 		-device virtio-net-pci,netdev=n0
 		-display none -monitor none -serial "file:$qdir/$1")
 }
@@ -467,23 +473,25 @@ cmd_refuse() {
 
 # --- Installer ISO ----------------------------------------------------------
 # The real ISO boots through the UEFI firmware, so the test covers its boot image.
-# ask.sh writes "fa-ask: NAME" to /dev/kmsg before each question. The test waits for
-# these lines on the serial port, then types with the QEMU monitor.
+# The install window (gui.py) writes "fa-ask: gui ..." to /dev/kmsg when its state
+# changes. The text screen (ask.sh) writes "fa-ask: NAME" before each question. The test
+# waits for these lines on the serial port, then types with the QEMU monitor.
 # ignore_loglevel shows them although grub uses "quiet". The serial port is the only
-# console, so no kernel message can get onto the install screen (virtual console 8).
+# console, so no kernel message can get onto the text screen (virtual console 8).
 iso_cmdline="console=ttyS0 ignore_loglevel"
 iso_pid=""
 
-# build_test_iso WORKDIR TAG: WORKDIR/test.iso from fedora-agentic:TAG in the test
-# registry, through scripts/iso.sh. VPN values come only from the caller.
+# build_test_iso WORKDIR TAG [ARGS]: WORKDIR/test.iso from fedora-agentic:TAG in the
+# test registry, through scripts/iso.sh. ARGS are more kernel arguments. VPN values come
+# only from the caller.
 build_test_iso() (
-	local wd="$1" itag="$2"
+	local wd="$1" itag="$2" args="${3:-}"
 	# Values of the caller must not change the test ISO.
 	unset DISK INSTALL_HOSTNAME ADMIN_USER SWAP_SIZE SSH_KEYS PASSWORD_HASH
 	export IMAGE_REF="10.0.2.2:${REGISTRY_PORT}/${image_name}:${itag}"
 	export SIGNED=1 COSIGN_PUB="$cosign_pub" SIGNED_IDENTITY="$registry_local"
 	export SSH_KEY_FILE="$vm_dir/id_admin.pub" END_ACTION=poweroff
-	export EXTRA_CMDLINE="$iso_cmdline" ISO_OUT="$wd/test.iso" ISO_SKIP_CHECK=1
+	export EXTRA_CMDLINE="$iso_cmdline${args:+ $args}" ISO_OUT="$wd/test.iso" ISO_SKIP_CHECK=1
 	usage_channel="$channel" scripts/iso.sh
 )
 
@@ -493,7 +501,8 @@ start_iso() {
 	: >"$qdir/$1"
 	rm -f "${qdir:?}/mon.sock"
 	qemu_common "$1"
-	(cd "$qdir" && exec taskset -c "$pin" qemu-kvm "${qemu_args[@]}" \
+	# The install window needs a DRM device. virtio-vga gives one, also with no display.
+	(cd "$qdir" && exec taskset -c "$pin" qemu-kvm "${qemu_args[@]}" -vga virtio \
 		-monitor unix:mon.sock,server=on,wait=off \
 		-drive "file=$2,media=cdrom,readonly=on,if=none,id=cd0" -device ide-cd,drive=cd0,bootindex=1 \
 		-no-reboot) &
@@ -540,6 +549,16 @@ PY
 	)
 }
 
+# send_keys KEY...: press keys, for example "esc", "spc", "down" or "ctrl-ret".
+send_keys() {
+	local key keys=()
+	for key in "$@"; do
+		keys+=("sendkey $key")
+	done
+	monitor "${keys[@]}" >/dev/null
+	log "keys: $*"
+}
+
 # type_line TEXT: type TEXT and Enter on the VM keyboard. TEXT: a-z, 0-9 and "-".
 type_line() {
 	local text="$1" i c keys=()
@@ -559,34 +578,92 @@ iso_fail() {
 	die "$1 (screen, if the VM still ran: $qdir/screen-fail.ppm)"
 }
 
-# wait_marker NAME N: wait until the serial port has the Nth "fa-ask: NAME" line.
 iso_log=""
+# marker_count REGEX: the number of "fa-ask: REGEX" lines on the serial port. REGEX must
+# end at a space or at the end of the line, so more words can follow it.
+marker_count() {
+	grep -acE "fa-ask: ($1)([[:space:]]|\$)" "$iso_log" || true
+}
+
+# has_marker REGEX N SECONDS: wait up to SECONDS for the Nth line.
+has_marker() {
+	local start=$SECONDS
+	while (($(marker_count "$1") < $2)); do
+		((SECONDS - start < $3)) || return 1
+		sleep 1
+	done
+}
+
+# wait_marker REGEX N: like has_marker, but the Nth line must come.
 wait_marker() {
 	local start=$SECONDS
-	while (($(grep -acE "fa-ask: $1[[:space:]]*\$" "$iso_log") < $2)); do
+	while ! has_marker "$1" "$2" 1; do
 		kill -0 "$iso_pid" 2>/dev/null || iso_fail "qemu exited while waiting for 'fa-ask: $1' ($2)"
 		! grep -aq 'Traceback (most recent call last)' "$iso_log" || iso_fail "the installer failed"
 		((SECONDS - start < 300)) || iso_fail "no 'fa-ask: $1' ($2) after 300 s"
-		sleep 1
 	done
 	log "serial: fa-ask: $1 ($2), after $((SECONDS - start)) s"
 }
 
-# The first answer is an empty host name: the screen must ask again. A key that is
-# typed right after a start can get lost (seen once), so send Enter up to 3 times.
-# Only then type real text.
-empty_hostname() {
+# enter_until REGEX N: press Enter until the Nth line comes. A key that is typed right
+# after a start can get lost (seen once), so send Enter up to 3 times.
+enter_until() {
 	local i
-	wait_marker hostname 1
 	for i in 1 2 3; do
 		type_line ""
-		for _ in $(seq 1 10); do
-			(($(grep -acE 'fa-ask: hostname[[:space:]]*$' "$iso_log") < 2)) || return 0
-			sleep 1
-		done
-		log "no new question after Enter (try $i)"
+		! has_marker "$1" "$2" 10 || return 0
+		log "no 'fa-ask: $1' ($2) after Enter (try $i)"
 	done
 	iso_fail "the screen ignores the keyboard"
+}
+
+# Text screen. The first answer is an empty host name: the screen must ask again.
+# Only then type real text.
+empty_hostname() {
+	wait_marker hostname 1
+	enter_until hostname 2
+}
+
+# The window must open. A marker of the text screen here means that it did not.
+wait_window() {
+	wait_marker "gui ready|hostname" 1
+	(($(marker_count "gui ready") > 0)) || iso_fail "the text screen opened, not the window"
+}
+
+# gui_pick DISK KEY...: press the keys until the window selects DISK (up to 3 times).
+gui_pick() {
+	local disk="$1" i
+	shift
+	# The focus leaves the hostname only after the name check. No marker shows this.
+	sleep 2
+	for i in 1 2 3; do
+		send_keys "$@"
+		! has_marker "gui disk=$disk" 1 5 || return 0
+		log "disk $disk is not selected (try $i)"
+	done
+	iso_fail "cannot select the disk $disk in the window"
+}
+
+# gui_confirm HOST DISK: press Ctrl+Enter and wait for the dialog. Return 0 only if it
+# shows exactly HOST and DISK.
+gui_confirm() {
+	local n line
+	n="$(marker_count "gui confirm")"
+	send_keys ctrl-ret
+	wait_marker "gui confirm" $((n + 1))
+	line="$(grep -a 'fa-ask: gui confirm ' "$iso_log" | tail -n 1 | tr -d '\r')"
+	log "serial: fa-ask:${line##*fa-ask:}"
+	[[ "$line" == *"fa-ask: gui confirm host=$1 disk=$2" ]]
+}
+
+# gui_new_hostname NAME: close the dialog and replace the hostname. Alt+H gives the
+# focus to the hostname and selects its text. The disk stays selected.
+gui_new_hostname() {
+	send_keys esc
+	# The dialog closes with an animation.
+	sleep 2
+	send_keys alt-h
+	type_line "$1"
 }
 
 # screenshot NAME: save the screen as $qdir/NAME.png.
@@ -618,15 +695,16 @@ PY
 	log "screenshot: $qdir/$1.png"
 }
 
-# assert_unwritten WHEN: QEMU has counted no write to any of the three disks.
+# assert_unwritten WHEN: QEMU has counted no write to any disk (3 with a decoy, else 2).
 assert_unwritten() {
-	local stats
+	local stats count=2
+	[[ ! -f "$qdir/decoy.qcow2" ]] || count=3
 	stats="$(monitor 'info blockstats' | grep -a '^virtio[0-9]*:')"
-	if [[ "$(grep -c ' wr_bytes=0 .* wr_operations=0 ' <<<"$stats")" != 3 ]]; then
+	if [[ "$(grep -c ' wr_bytes=0 .* wr_operations=0 ' <<<"$stats")" != "$count" ]]; then
 		echo "$stats" >&2
 		iso_fail "FAIL: a disk was written $1"
 	fi
-	log "OK: no write to any of the 3 disks $1: $(grep -o '^virtio[0-9]*\|wr_bytes=[0-9]*' <<<"$stats" | tr '\n' ' ')"
+	log "OK: no write to any of the $count disks $1: $(grep -o '^virtio[0-9]*\|wr_bytes=[0-9]*' <<<"$stats" | tr '\n' ' ')"
 }
 
 disk_sums() {
@@ -649,27 +727,31 @@ cmd_iso_up() {
 	log "ISO built after $((SECONDS - start)) s ($(du -h "$iso" | cut -f1))"
 	before="$(disk_sums)"
 
-	# --- Install. The answers before "back" select the decoy disk: they must not count.
+	# --- Install through the window. The answers before "back" select the decoy disk:
+	# they must not count.
 	local host=iso-vm-7
 	iso_log="$vm_dir/install.log"
 	log "starting the ISO with UEFI firmware: $cpus vCPUs, 8 GiB, cpus $pin (log: $iso_log)"
 	start=$SECONDS
 	start_iso install.log "$iso"
-	empty_hostname
+	wait_window
+	# An empty host name must give an error. Only then type real text.
+	enter_until "gui host-error" 1
 	type_line wrong-name
-	wait_marker disk 1
-	type_line ""
-	wait_marker disk 2
+	# The focus is on the first usable disk: the decoy.
+	gui_pick vda spc
 	screenshot screen-disks
-	assert_unwritten "before the disk number"
-	type_line 1
-	wait_marker confirm 1
-	type_line back
-	wait_marker hostname 3
-	type_line "$host"
-	wait_marker disk 3
-	type_line 2
-	wait_marker confirm 2
+	assert_unwritten "before the dialog"
+	gui_confirm wrong-name vda || iso_fail "FAIL: the dialog does not show wrong-name and vda"
+	gui_new_hostname "$host"
+	# The data disk is too small. Down can skip its row or stop there.
+	gui_pick vdc down spc
+	if ! gui_confirm "$host" vdc; then
+		log "the dialog is wrong: type the hostname again"
+		gui_new_hostname "$host"
+		sleep 2
+		gui_confirm "$host" vdc || iso_fail "FAIL: the dialog does not show $host and vdc"
+	fi
 	screenshot screen-confirm
 	assert_unwritten "before the word erase"
 	[[ "$(disk_sums)" == "$before" ]] || die "FAIL: a disk file changed before the word erase"
@@ -693,10 +775,10 @@ cmd_iso_up() {
 	log "starting the ISO again, no input"
 	before="$after"
 	start_iso again.log "$iso"
-	wait_marker hostname 1
+	wait_window
 	sleep 60
 	[[ "$(grep -ac 'fa-ask: ' "$iso_log")" == 1 ]] || iso_fail "FAIL: the screen went on without input"
-	assert_unwritten "60 s after the hostname question"
+	assert_unwritten "60 s after the window opened"
 	screenshot screen-again
 	stop_iso
 	mv -f "$vm_dir/vars.installed" "$vm_dir/vars.fd"
@@ -808,7 +890,8 @@ cmd_iso_keys() {
 	(
 		export NETBIRD_SETUPKEY="$nb_key" NETBIRD_MANAGEMENT_URL="$url"
 		export TAILSCALE_AUTHKEY="$ts_key" TAILSCALE_ARGS="--login-server=$url"
-		build_test_iso "$keys_dir" "$tag"
+		# fa.text: this install uses the text screen.
+		build_test_iso "$keys_dir" "$tag" fa.text
 	)
 
 	iso_log="$keys_dir/install.log"
@@ -816,6 +899,7 @@ cmd_iso_keys() {
 	log "installing from the ISO (log: $iso_log)"
 	start_iso install.log "$keys_dir/test.iso"
 	empty_hostname
+	(($(marker_count "gui ready") == 0)) || iso_fail "FAIL: the window opened with fa.text"
 	type_line iso-keys
 	wait_marker disk 1
 	type_line 1
@@ -933,6 +1017,45 @@ cmd_iso_keys() {
 	log "OK: iso-keys passed"
 }
 
+# --- ISO without a display driver: the window cannot open. No install.
+fallback_dir="$vm_dir/iso-fallback"
+# nomodeset stops the GPU driver. With UEFI, simpledrm still makes a DRM device from the
+# firmware frame buffer, so it must be off too. Then no driver draws the text screen in
+# this VM: the screenshot can show an old picture.
+no_display="nomodeset initcall_blacklist=simpledrm_platform_driver_init"
+cleanup_iso_fallback() {
+	stop_iso
+	# The screenshots stay after the work directory is gone.
+	cp "$fallback_dir"/screen-* "$vm_dir/" 2>/dev/null || true
+	rm -rf "${fallback_dir:?}"
+}
+
+cmd_iso_fallback() {
+	parse_args "$@"
+	vm_alive && die "VM already running (pid $(<"$pidfile")). Run vm:down first."
+	check_vm_prereqs
+	trap cleanup_iso_fallback EXIT
+	# No SSH port, so this test can run at the same time as vm:iso.
+	ssh_forward=""
+	rm -rf "${fallback_dir:?}"
+	rm -f "${vm_dir:?}"/{screen-fallback.png,screen-fail.ppm}
+	new_disks "$fallback_dir"
+	log "building the ISO with: $no_display"
+	build_test_iso "$fallback_dir" "$tag" "$no_display"
+
+	iso_log="$fallback_dir/install.log"
+	local start=$SECONDS
+	log "starting the ISO (log: $iso_log)"
+	start_iso install.log "$fallback_dir/test.iso"
+	wait_marker "gui ready|hostname" 1
+	(($(marker_count "gui ready") == 0)) || iso_fail "FAIL: the window opened without a display driver"
+	# The text screen reads the keyboard.
+	empty_hostname
+	assert_unwritten "with the text screen open"
+	screenshot screen-fallback
+	log "OK: iso-fallback passed, the text screen opened ($((SECONDS - start)) s)"
+}
+
 cmd_ssh() {
 	[[ -r "$ssh_key" ]] || die "no VM key: run vm:up"
 	exec ssh "${ssh_opts[@]}" -o BatchMode=no "$admin_user@127.0.0.1" "$@"
@@ -967,9 +1090,10 @@ case "$sub" in
 	refuse) cmd_refuse "$@" ;;
 	iso-up) cmd_iso_up "$@" ;;
 	iso-keys) cmd_iso_keys "$@" ;;
+	iso-fallback) cmd_iso_fallback "$@" ;;
 	ssh) cmd_ssh "$@" ;;
 	push-signed) cmd_push_signed "$@" ;;
 	push-unsigned) cmd_push_unsigned "$@" ;;
 	down) cmd_down "$@" ;;
-	*) die "usage: vm.sh registry|up|refuse|iso-up|iso-keys|ssh|push-signed|push-unsigned|down" ;;
+	*) die "usage: vm.sh registry|up|refuse|iso-up|iso-keys|iso-fallback|ssh|push-signed|push-unsigned|down" ;;
 esac

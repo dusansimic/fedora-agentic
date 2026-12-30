@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# The install screen. render-kickstart.sh embeds this file as a %pre script when
-# ASK_AT_INSTALL=1. It asks for the host name and the disk, then writes
-# fa-network.ks and fa-disk.ks for the %include lines of the Kickstart file.
+# The text install screen, and the rules of both install screens. With
+# ASK_AT_INSTALL=1, render-kickstart.sh puts this file into a %pre script.
+# It asks for the host name and the disk, then writes fa-network.ks and
+# fa-disk.ks for the %include lines of the Kickstart file.
 # No answer has a default: the disk is erased only after the word "erase".
 #
-# The renderer sets these values first:
+# The commands for the window (gui.py). They use no terminal and no VT:
+#   ask.sh disks            name, usable (0|1), GiB, type, model, detail (tabs)
+#   ask.sh check-host NAME  exit 1 and the reason for a bad host name
+#   ask.sh write HOST DISK  write the two files, or neither and the reason
+#
+# The renderer exports these values first:
 #   FA_ASK_IMAGE, FA_ASK_SIGNED (0|1), FA_ASK_ADMIN, FA_ASK_MIN_BYTES,
 #   FA_ASK_NETBIRD (0|1), FA_ASK_NETBIRD_URL, FA_ASK_TAILSCALE (0|1)
 # Test overrides. The rendered script unsets them, so no kernel argument can set them:
@@ -95,21 +101,24 @@ fs_text() {
 	[[ -z $cleaned ]] || text+=" \"${cleaned:0:16}\""
 }
 
-# Set $choices (disks with a number), $rows (the screen list), $size_of and $model_of.
+# Set $choices (disks with a number), $rows (the screen list), $table (the lines
+# of "disks"), $size_of, $model_of and $reason_of.
 choices=()
 rows=""
-declare -A size_of model_of
+table=""
+host_error=""
+declare -A size_of model_of reason_of
 scan_disks() {
-	local lines line name parent size model type reason summary count row
+	local lines line name parent size model type reason summary count row usable detail
 	local -a names=()
 	local -A disk_line=() parts=() contents=()
 
 	if [[ -n ${FA_ASK_LSBLK_CMD:-} ]]; then
-		lines=$(bash -c "$FA_ASK_LSBLK_CMD" </dev/null)
+		lines=$(bash -c "$FA_ASK_LSBLK_CMD" </dev/null) || return
 	else
 		# Disks can appear late.
 		udevadm settle </dev/null || true
-		lines=$(lsblk -b -P -o KNAME,PKNAME,TYPE,RM,RO,TRAN,ROTA,SIZE,FSTYPE,LABEL,MODEL </dev/null)
+		lines=$(lsblk -b -P -o KNAME,PKNAME,TYPE,RM,RO,TRAN,ROTA,SIZE,FSTYPE,LABEL,MODEL </dev/null) || return
 	fi
 
 	while IFS= read -r line; do
@@ -138,6 +147,8 @@ scan_disks() {
 
 	choices=()
 	rows=""
+	table=""
+	reason_of=()
 	while IFS= read -r name; do
 		[[ -n $name ]] || continue
 		parse_line "${disk_line[$name]}"
@@ -171,6 +182,9 @@ scan_disks() {
 		fi
 
 		if [[ -n $reason ]]; then
+			usable=0
+			detail="cannot be used: $reason"
+			reason_of[$name]=$reason
 			printf -v row '  %-2s %-8s %6s GiB  %-8s  cannot be used: %s' \
 				'-)' "$name" "$((size / gib))" "$type" "$reason"
 		else
@@ -186,6 +200,8 @@ scan_disks() {
 				summary=empty
 			fi
 			((${#summary} <= 60)) || summary="${summary:0:57}..."
+			usable=1
+			detail=$summary
 			choices+=("$name")
 			size_of[$name]=$((size / gib))
 			model_of[$name]=$model
@@ -193,6 +209,9 @@ scan_disks() {
 				"${#choices[@]})" "$name" "$((size / gib))" "$type" "$model" "$summary"
 		fi
 		rows+=$row$'\n'
+		# No field can hold a tab: clean removes it.
+		printf -v row '%s\t%s\t%s\t%s\t%s\t%s' "$name" "$usable" "$((size / gib))" "$type" "$model" "$detail"
+		table+=$row$'\n'
 	done < <(printf '%s\n' "${names[@]}" | sort -V)
 }
 
@@ -211,23 +230,50 @@ header() {
 	printf 'Tailscale : %s\n\n' "$tailscale"
 }
 
-ask_hostname() {
-	# The same rule as INSTALL_HOSTNAME in render-kickstart.sh.
+# The same rule as INSTALL_HOSTNAME in render-kickstart.sh. For a bad name it
+# sets $host_error and returns 1.
+check_host() {
 	local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+	if [[ -z $1 ]]; then
+		host_error="Type a name. There is no default."
+	elif ((${#1} > 64)); then
+		host_error="Too long: 64 characters are the maximum."
+	elif [[ ! $1 =~ ^[A-Za-z0-9.-]+$ ]]; then
+		host_error="Use only letters, digits, '-' and '.'."
+	elif [[ ! $1 =~ ^$label(\.$label)*$ ]]; then
+		host_error="Each part between dots needs 1 to 63 characters, and no '-' at its start or end."
+	else
+		return 0
+	fi
+	return 1
+}
+
+# write_files HOST DISK: write the two files with mode 0600. After an error,
+# neither file exists. Call it only with a checked name and a disk from the scan.
+write_files() {
+	local network=$out_dir/fa-network.ks disks=$out_dir/fa-disk.ks
+	if (
+		umask 077
+		rm -f -- "$network" "$disks" "$network.new" "$disks.new" &&
+			printf 'network --bootproto=dhcp --activate --hostname=%s\n' "$1" >"$network.new" &&
+			printf 'ignoredisk --only-use=%s\n' "$2" >"$disks.new" &&
+			mv -f -- "$network.new" "$network" &&
+			mv -f -- "$disks.new" "$disks"
+	); then
+		return 0
+	fi
+	rm -f -- "$network" "$disks" "$network.new" "$disks.new"
+	return 1
+}
+
+ask_hostname() {
 	while :; do
 		ask 'Hostname: ' hostname
 		host=$answer
-		if [[ -z $host ]]; then
-			echo "Type a name. There is no default."
-		elif ((${#host} > 64)); then
-			echo "Too long: 64 characters are the maximum."
-		elif [[ ! $host =~ ^[A-Za-z0-9.-]+$ ]]; then
-			echo "Use only letters, digits, '-' and '.'."
-		elif [[ ! $host =~ ^$label(\.$label)*$ ]]; then
-			echo "Each part between dots needs 1 to 63 characters, and no '-' at its start or end."
-		else
+		if check_host "$host"; then
 			return 0
 		fi
+		echo "$host_error"
 	done
 }
 
@@ -274,6 +320,58 @@ ask_confirm() {
 	done
 }
 
+# fail REASON: the last line of a command that cannot continue.
+fail() {
+	printf '%s\n' "$1"
+	exit 1
+}
+
+usage() {
+	echo "usage: ask.sh [disks | check-host NAME | write HOST DISK]" >&2
+	exit 2
+}
+
+# The "write" command. The disks can differ from the list that the user saw.
+write_answers() {
+	local host=$1 disk=$2 name
+	# An error must not leave the files of an earlier call.
+	rm -f -- "$out_dir/fa-network.ks" "$out_dir/fa-disk.ks" || fail "cannot remove the old answer files"
+	check_host "$host" || fail "$host_error"
+	scan_disks || fail "cannot read the disks"
+	# Compare as text. The argument is never a pattern, an index or a number.
+	for name in "${choices[@]}"; do
+		if [[ $name == "$disk" ]]; then
+			write_files "$host" "$name" || fail "cannot write the answer files"
+			mark "done disk=$name"
+			return 0
+		fi
+	done
+	for name in "${!reason_of[@]}"; do
+		[[ $name != "$disk" ]] || fail "$name cannot be used: ${reason_of[$name]}"
+	done
+	fail "the selected disk is not there"
+}
+
+if (($#)); then
+	case $1 in
+		disks)
+			(($# == 1)) || usage
+			scan_disks || fail "cannot read the disks"
+			printf '%s' "$table"
+			;;
+		check-host)
+			(($# == 2)) || usage
+			check_host "$2" || fail "$host_error"
+			;;
+		write)
+			(($# == 3)) || usage
+			write_answers "$2" "$3"
+			;;
+		*) usage ;;
+	esac
+	exit 0
+fi
+
 exec <"$tty_in" >"$tty_out"
 if ((! test_mode)); then
 	trap 'to_vt 1' EXIT
@@ -288,11 +386,7 @@ while ((! confirmed)); do
 	ask_confirm
 done
 
-(
-	umask 077
-	printf 'network --bootproto=dhcp --activate --hostname=%s\n' "$host" >"$out_dir/fa-network.ks"
-	printf 'ignoredisk --only-use=%s\n' "$disk" >"$out_dir/fa-disk.ks"
-)
+write_files "$host" "$disk" || exit 1
 printf '\nThe installation starts on %s.\n' "$disk"
 mark "done disk=$disk"
 echo "fa-ask: hostname=$host disk=$disk" >&2

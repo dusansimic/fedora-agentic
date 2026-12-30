@@ -144,6 +144,34 @@ fetch() {
 	die "download failed. Run the build again to continue it"
 }
 
+# check_screen ISO: the install window (kickstart/gui.py) needs these files in the
+# installer. Without them the text screen opens, so this is only a warning.
+check_screen() {
+	local lba list path missing=()
+	# unsquashfs reads install.img in place in the ISO: no copy of 900 MB.
+	lba="$(xorriso -indev "$1" -find /images/install.img -exec report_lba 2>/dev/null |
+		sed -nE 's/^File data lba: *[0-9]+ *, *([0-9]+) *,.*/\1/p')" || lba=""
+	local paths=(
+		usr/bin/gnome-kiosk
+		usr/libexec/anaconda/run-in-new-session
+		usr/lib64/girepository-1.0/Gtk-4.0.typelib
+		usr/lib64/girepository-1.0/Adw-1.typelib
+	)
+	if [[ ! "$lba" =~ ^[0-9]+$ ]] || ! list="$(unsquashfs -offset $((lba * 2048)) -l "$1" "${paths[@]}" 2>/dev/null)"; then
+		log "WARNING: cannot read images/install.img. The installer may use the text screen, not the window"
+		return 0
+	fi
+	for path in "${paths[@]}"; do
+		grep -qxF "squashfs-root/$path" <<<"$list" || missing+=("$path")
+	done
+	if ((${#missing[@]})); then
+		log "WARNING: the installer of this Fedora ISO has no ${missing[*]}"
+		log "WARNING: the installer will use the text screen, not the window"
+	else
+		log "the installer has the parts for the install window"
+	fi
+}
+
 # check_grub FILE WHERE: entry 0 starts the installer with our Kickstart file.
 check_grub() {
 	local word words=()
@@ -165,6 +193,7 @@ check_grub() {
 main() {
 	local base image
 	get_fedora_iso
+	check_screen "$base"
 
 	# mkksiso cannot rebuild the UEFI boot image without real root, so it is
 	# skipped here and repaired below.
