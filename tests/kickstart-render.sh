@@ -216,10 +216,130 @@ expect_ok "output file"
 leftover=("$(dirname "$ks")"/.render.*)
 [[ ! -e "${leftover[0]}" ]] && ok "no temporary file left" || bad "temporary file left"
 
+# --- ASK_AT_INSTALL: the install screen asks for the host name and the disk
+expect_fail "bad ASK_AT_INSTALL" ASK_AT_INSTALL=2
+expect_fail "ASK_AT_INSTALL=yes refused" ASK_AT_INSTALL=yes
+expect_fail "install screen with DISK refused" ASK_AT_INSTALL=1
+expect_fail "install screen with INSTALL_HOSTNAME refused" ASK_AT_INSTALL=1 DISK= INSTALL_HOSTNAME=agent1
+
+expect_ok "default mode" SIGNED=1
+default_ks="$(<"$ks")"
+expect_ok "ASK_AT_INSTALL=0" ASK_AT_INSTALL=0
+[[ "$(<"$ks")" == "$default_ks" ]] && ok "ASK_AT_INSTALL=0 equals the default" || bad "ASK_AT_INSTALL=0 equals the default"
+grep -qE '%include|FA_ASK|@@[A-Z_]+@@' "$ks" && bad "default mode has install screen text" || ok "default mode has no install screen text"
+
+expect_ok "install screen" ASK_AT_INSTALL=1 DISK=
+[[ "$ks" == */out"$n"/installer.ks && -f "$ks" ]] && ok "output is installer.ks" || bad "output is installer.ks"
+[[ "$(stat -c %a "$ks")" == 600 ]] && ok "installer.ks mode is 0600" || bad "installer.ks mode is 0600"
+ask_ks="$(<"$ks")"
+# Only the two command lines differ before %pre, and %post is the same.
+commands() { sed '/^%pre /,$d' <<<"$1"; }
+changes="$(diff <(commands "$default_ks") <(commands "$ask_ks") | grep '^[<>]' || true)"
+[[ "$changes" == '< network --bootproto=dhcp --activate --hostname=fedora-agentic
+> %include /tmp/fa-network.ks
+< ignoredisk --only-use=sda
+> %include /tmp/fa-disk.ks' ]] && ok "only the network and ignoredisk lines change" || bad "command section: $changes"
+[[ "$(sed -n '/^%post /,$p' <<<"$default_ks")" == "$(sed -n '/^%post /,$p' <<<"$ask_ks")" ]] && ok "%post does not change" || bad "%post does not change"
+# The signature %pre stays first and unchanged.
+first_pre() { awk '/^%pre / {on = 1} on {print} on && /^%end$/ {exit}' <<<"$1"; }
+[[ "$(first_pre "$default_ks")" == "$(first_pre "$ask_ks")" ]] && ok "signature %pre does not change" || bad "signature %pre does not change"
+
+# ask_pre: the body of the second %pre of $ks, the install screen.
+ask_pre() { awk '/^%pre / {n++; on = (n == 2); next} on && /^%end$/ {on = 0} on' "$ks"; }
+[[ "$(grep -c '^%pre --interpreter /bin/bash --erroronfail$' "$ks")" == 2 && "$(grep -c '^%end$' "$ks")" == 3 ]] && ok "two %pre sections" || bad "two %pre sections"
+ask_pre | bash -n && ok "install screen script parses" || bad "install screen script parses"
+[[ "$(ask_pre | sed -n '/^#!/,$p')" == "$(<kickstart/ask.sh)" ]] && ok "ask.sh is embedded unchanged" || bad "ask.sh is embedded unchanged"
+# A "%" at the start of a line can end a section. "@@" looks like a token.
+grep -qE '^%|@@' kickstart/ask.sh && bad "ask.sh has a line that the renderer or Anaconda can misread" || ok "ask.sh is safe to embed"
+
+# value NAME: the decoded value that the renderer gives to ask.sh.
+value() {
+	local b64
+	b64="$(ask_pre | sed -n "s/^FA_ASK_$1=\"\\\$(val '\\([A-Za-z0-9+\\/=]*\\)')\"\$/\\1/p")"
+	printf '%s' "$b64" | base64 -d
+}
+value_is() { [[ "$(value "$1")" == "$2" ]] && ok "$3" || bad "$3: $1 is '$(value "$1")'"; }
+value_is IMAGE ghcr.io/dusansimic/fedora-agentic:stable "image value"
+value_is SIGNED 1 "signed value"
+value_is ADMIN alice "admin value"
+value_is MIN_BYTES $((48 * 1024 * 1024 * 1024)) "minimum size with default swap"
+value_is NETBIRD 0 "no NetBird key"
+value_is TAILSCALE 0 "no Tailscale key"
+expect_ok "install screen, no swap, unsigned" ASK_AT_INSTALL=1 DISK= SWAP_SIZE=0 SIGNED=0 ADMIN_USER=bob
+value_is MIN_BYTES $((32 * 1024 * 1024 * 1024)) "minimum size without swap"
+value_is SIGNED 0 "unsigned value"
+value_is ADMIN bob "admin bob value"
+expect_ok "URL and arguments without a key" ASK_AT_INSTALL=1 DISK= NETBIRD_MANAGEMENT_URL=https://nb.example.org TAILSCALE_ARGS=--ssh
+value_is NETBIRD 0 "URL without key: NetBird off"
+value_is NETBIRD_URL "" "URL without key: no URL on the screen"
+value_is TAILSCALE 0 "arguments without key: Tailscale off"
+
+secrets=(tskey-SECRET-ts 'SECRET-netbird-key' '--login-server=https://SECRET-args')
+expect_ok "install screen with keys" ASK_AT_INSTALL=1 DISK= TAILSCALE_AUTHKEY="${secrets[0]}" \
+	NETBIRD_SETUPKEY="${secrets[1]}" TAILSCALE_ARGS="${secrets[2]}" NETBIRD_MANAGEMENT_URL=https://nb.example.org
+value_is NETBIRD 1 "NetBird joins"
+value_is TAILSCALE 1 "Tailscale joins"
+value_is NETBIRD_URL https://nb.example.org "NetBird URL value"
+[[ "$(decode post /etc/fedora-agentic/secrets/netbird.setupkey)" == "${secrets[1]}" ]] && ok "%post still gets the key" || bad "%post still gets the key"
+# No key in the install screen, plain or base64.
+decoded="$(ask_pre | { grep -oE "val '[A-Za-z0-9+/=]*'" || true; } | cut -d"'" -f2 | while read -r b; do
+	printf '%s' "$b" | base64 -d
+	echo
+done)"
+for s in "${secrets[@]}"; do
+	if [[ "$(ask_pre)" == *"$s"* || "$(ask_pre)" == *"$(printf '%s' "$s" | base64 | tr -d '\n')"* || "$decoded" == *"$s"* ]]; then
+		bad "a key is in the install screen: $s"
+	else
+		ok "no key in the install screen: $s"
+	fi
+done
+
+url="https://x/\"'\$(touch $work/pwned)\`id\` & \\ @@HOSTNAME@@ @@ASK_SECTION@@"$'\x1b[2J\n%end\n%post\nreboot'
+expect_ok "install screen with hostile values" ASK_AT_INSTALL=1 DISK= NETBIRD_SETUPKEY=k NETBIRD_MANAGEMENT_URL="$url" \
+	SSH_KEYS="${good_key% *} a @@ASK_SECTION@@ %include x"
+value_is NETBIRD_URL "$url" "hostile URL comes back byte-exact"
+grep -qF 'a @@ASK_SECTION@@ %include x"' "$ks" && ok "token in an SSH key comment stays text" || bad "token in an SSH key comment stays text"
+[[ "$(grep -c '^%pre ' "$ks")" == 2 && "$(grep -c '^%post ' "$ks")" == 1 && "$(grep -c '^%end$' "$ks")" == 3 ]] && ok "hostile URL keeps the section structure" || bad "hostile URL keeps the section structure"
+ask_pre | bash -n && ok "hostile values: script parses" || bad "hostile values: script parses"
+
+# Run the rendered script, as the installer does. Files replace /dev and /tmp, and
+# false tools replace the hardware. The environment plays a hostile kernel command line.
+sim="$work/sim"
+mkdir -p "$sim/bin" "$sim/out"
+for tool in chvt udevadm; do
+	printf '#!/bin/sh\nexit 0\n' >"$sim/bin/$tool"
+done
+printf '#!/bin/sh\necho %s\n' "'KNAME=\"vda\" PKNAME=\"\" TYPE=\"disk\" RM=\"0\" RO=\"0\" TRAN=\"\" ROTA=\"1\" SIZE=\"64424509440\" FSTYPE=\"\" LABEL=\"\" MODEL=\"\"'" >"$sim/bin/lsblk"
+chmod +x "$sim/bin/"*
+printf 'agent1\n1\nerase\n' >"$sim/in"
+ask_pre | sed -e "s|:-/dev/tty8}|:-$sim/TTY}|" -e "s|:-/tmp}|:-$sim/out}|" -e "s|:-/dev/kmsg}|:-$sim/kmsg}|" |
+	sed -e "s|FA_ASK_TTY_IN:-$sim/TTY|FA_ASK_TTY_IN:-$sim/in|" -e "s|FA_ASK_TTY_OUT:-$sim/TTY|FA_ASK_TTY_OUT:-$sim/screen|" >"$sim/pre.sh"
+# Never run it with a real path left in it.
+if grep -qE ':-/(dev/[a-z0-9]+|tmp)\}' "$sim/pre.sh"; then
+	bad "cannot prepare the simulated run"
+else
+	rc=0
+	env -i PATH="$sim/bin:$PATH" FA_ASK_IMAGE=evil FA_ASK_MIN_BYTES=1 FA_ASK_TTY_IN=/dev/null FA_ASK_TTY_OUT=/dev/null \
+		FA_ASK_OUT_DIR=/nonexistent FA_ASK_KMSG=/dev/null FA_ASK_LSBLK_CMD=false \
+		timeout 20 bash "$sim/pre.sh" >/dev/null 2>"$sim/stderr" || rc=$?
+	if ((rc == 0)) && [[ "$(<"$sim/out/fa-network.ks")" == "network --bootproto=dhcp --activate --hostname=agent1" &&
+		"$(<"$sim/out/fa-disk.ks")" == "ignoredisk --only-use=vda" ]]; then
+		ok "rendered script writes the two files, environment ignored"
+	else
+		bad "rendered script: rc=$rc $(<"$sim/stderr")"
+	fi
+	grep -qF 'Image     : ghcr.io/dusansimic/fedora-agentic:stable (signature checked)' "$sim/screen" && ok "rendered script shows the real image" || bad "rendered script shows the real image"
+	grep -qF 'joins on first boot (https://x/"' "$sim/screen" && ok "rendered script shows the URL" || bad "rendered script shows the URL"
+	grep -q $'\x1b' "$sim/screen" && bad "escape byte on the screen" || ok "no escape byte on the screen"
+	[[ ! -e "$work/pwned" ]] && ok "hostile URL ran no command" || bad "hostile URL ran no command"
+fi
+
 # --- Kickstart syntax (optional)
 if command -v ksvalidator >/dev/null; then
 	for s in 0 1; do
 		render SIGNED=$s TAILSCALE_AUTHKEY=k && ksvalidator -v F45 "$ks" >/dev/null && ok "ksvalidator SIGNED=$s" || bad "ksvalidator SIGNED=$s"
+		render SIGNED=$s ASK_AT_INSTALL=1 DISK= && ksvalidator -v F45 "$ks" >/dev/null && ok "ksvalidator install screen SIGNED=$s" || bad "ksvalidator install screen SIGNED=$s"
+		render SIGNED=$s ASK_AT_INSTALL=1 DISK= TAILSCALE_AUTHKEY=k NETBIRD_SETUPKEY=k && ksvalidator -v F45 "$ks" >/dev/null && ok "ksvalidator install screen with keys SIGNED=$s" || bad "ksvalidator install screen with keys SIGNED=$s"
 	done
 else
 	echo "skip ksvalidator not installed"

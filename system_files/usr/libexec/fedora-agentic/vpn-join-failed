@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Report that the VPN join failed after the last attempt: an error in the
+# journal and a login notice. Started by OnFailure= of the join unit.
+# Key files are only checked for existence. Their content is never read.
+set -euo pipefail
+
+unit=fedora-agentic-vpn-join.service
+dir="${VPN_SECRETS_DIR:-/etc/fedora-agentic/secrets}"
+# SSH logins (pam_motd) show the motd file. The console login does not show files
+# in motd.d, so kmscon and agetty show the issue file above the login prompt.
+motd=/run/motd.d/50-fedora-agentic-vpn-join.motd
+issue=/run/issue.d/50-fedora-agentic-vpn-join.issue
+
+# systemd also starts this after a failed attempt that it will retry. In that
+# case the unit is not in the "failed" state.
+[[ "$(systemctl show --property=SubState --value "$unit")" == failed ]] || exit 0
+
+vpns=()
+[[ -e "$dir/tailscale.authkey" ]] && vpns+=(Tailscale)
+[[ -e "$dir/netbird.setupkey" ]] && vpns+=(NetBird)
+what="${vpns[*]:-VPN}"
+what="${what// / and }"
+
+# "<3>" is the journal priority "err".
+echo "<3>$what did not join. No more automatic attempts. See: journalctl -u ${unit%.service}" >&2
+
+# -Z gives the SELinux label of the path. With the inherited label var_run_t,
+# kmscon (the console) cannot read the issue file.
+mkdir -p -Z "${motd%/*}" "${issue%/*}"
+cat >"$motd" <<MOTD
+
+*** ERROR: $what did not join. ***
+There are no more automatic attempts.
+See the log:  journalctl -u ${unit%.service}
+Try again:    sudo systemctl reset-failed ${unit%.service} && sudo systemctl restart ${unit%.service}
+
+MOTD
+cp -Z -- "$motd" "$issue"
+chmod 0644 "$motd" "$issue"
+# Redraw login prompts that are already on screen.
+agetty --reload || true

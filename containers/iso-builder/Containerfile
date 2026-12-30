@@ -1,0 +1,12 @@
+# check=skip=InvalidDefaultArgInFrom
+# Tools for scripts/build-iso.sh: check, patch and repair the Fedora netinst ISO.
+# scripts/iso.sh sets FEDORA_VERSION to STABLE_VERSION.
+ARG FEDORA_VERSION=45
+FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION}
+
+# No version pins: the tools must match the Fedora release of the netinst ISO.
+# lorax gives mkksiso. distribution-gpg-keys gives the Fedora release key.
+# hadolint ignore=DL3041
+RUN dnf -y install --setopt=install_weak_deps=False \
+		curl distribution-gpg-keys gnupg2 isomd5sum lorax mtools util-linux xorriso \
+	&& dnf clean all

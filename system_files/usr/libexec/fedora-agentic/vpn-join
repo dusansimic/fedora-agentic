@@ -83,6 +83,21 @@ join_netbird() {
 	fi
 }
 
+# Value of one property of the join unit. Empty when systemd does not answer.
+unit_value() {
+	systemctl show --property="$1" --value fedora-agentic-vpn-join.service 2>/dev/null || true
+}
+
 join_tailscale || rc=1
 join_netbird || rc=1
+
+# Exit with 75 on the last attempt. The unit does not restart on this status.
+if ((rc != 0)); then
+	restarts="$(unit_value NRestarts)"
+	max="$(unit_value StartLimitBurst)"
+	if [[ "$restarts" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]]; then
+		log "attempt $((restarts + 1)) of $max failed"
+		((restarts + 1 < max)) || rc=75
+	fi
+fi
 exit "$rc"

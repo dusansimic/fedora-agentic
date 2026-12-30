@@ -26,6 +26,15 @@ abs() {
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
+# --- Who selects the host name and the disk: this script, or the install screen
+ask="${ASK_AT_INSTALL:-0}"
+[[ "$ask" == 0 || "$ask" == 1 ]] || die "ASK_AT_INSTALL must be 0 or 1"
+if [[ "$ask" == 1 ]]; then
+	# A value here would be lost without a message.
+	[[ -z "${DISK:-}" ]] || die "DISK must be empty with ASK_AT_INSTALL=1: the install screen asks for the disk"
+	[[ -z "${INSTALL_HOSTNAME:-}" ]] || die "INSTALL_HOSTNAME must be empty with ASK_AT_INSTALL=1: the install screen asks for it"
+fi
+
 # --- Host name
 host="${INSTALL_HOSTNAME:-fedora-agentic}"
 label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
@@ -33,14 +42,16 @@ label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
 
 # --- Disk (required). ignoredisk accepts lists and globs, so only plain names pass.
 disk="${DISK:-}"
-[[ -n "$disk" ]] || die "DISK is required (for example nvme0n1, sda or disk/by-id/...). The disk is erased completely"
-disk="${disk#/dev/}"
-if [[ "$disk" =~ ^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)$ ]]; then
-	:
-elif [[ "$disk" =~ ^disk/by-id/([A-Za-z0-9._:+-]+)$ && "${BASH_REMATCH[1]}" != . && "${BASH_REMATCH[1]}" != .. ]]; then
-	:
-else
-	die "bad DISK: use a plain name (nvme0n1, sda, vda) or disk/by-id/NAME. No lists, spaces or globs"
+if [[ "$ask" == 0 ]]; then
+	[[ -n "$disk" ]] || die "DISK is required (for example nvme0n1, sda or disk/by-id/...). The disk is erased completely"
+	disk="${disk#/dev/}"
+	if [[ "$disk" =~ ^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)$ ]]; then
+		:
+	elif [[ "$disk" =~ ^disk/by-id/([A-Za-z0-9._:+-]+)$ && "${BASH_REMATCH[1]}" != . && "${BASH_REMATCH[1]}" != .. ]]; then
+		:
+	else
+		die "bad DISK: use a plain name (nvme0n1, sda, vda) or disk/by-id/NAME. No lists, spaces or globs"
+	fi
 fi
 
 # --- Admin user
@@ -193,18 +204,59 @@ post_body="${post_body%"$nl"}"
 [[ -n "$pre_body" ]] || pre_body=":"
 [[ -n "$post_body" ]] || post_body=":"
 
+# --- Host name and disk lines, and the install screen (kickstart/ask.sh)
+network_line="network --bootproto=dhcp --activate --hostname=$host"
+disk_line="ignoredisk --only-use=$disk"
+ask_section=""
+out_name="$host"
+if [[ "$ask" == 1 ]]; then
+	# ask.sh writes these files before Anaconda reads the command section.
+	network_line="%include /tmp/fa-network.ks"
+	disk_line="%include /tmp/fa-disk.ks"
+	out_name=installer
+
+	ask_values=""
+	ask_value() { ask_values+="FA_ASK_$1=\"\$(val '$(b64 "$2")')\"$nl"; }
+	# The screen gets the VPN state, never a key.
+	netbird=0 netbird_url="" tailscale=0
+	if [[ -n "${NETBIRD_SETUPKEY:-}" ]]; then
+		netbird=1
+		netbird_url="${NETBIRD_MANAGEMENT_URL:-}"
+	fi
+	[[ -z "${TAILSCALE_AUTHKEY:-}" ]] || tailscale=1
+	ask_value IMAGE "$image_ref"
+	ask_value SIGNED "$signed"
+	ask_value ADMIN "$admin"
+	# Smallest disk: swap plus 32 GiB.
+	ask_value MIN_BYTES "$((swap * 1048576 + 32 * 1073741824))"
+	ask_value NETBIRD "$netbird"
+	ask_value NETBIRD_URL "$netbird_url"
+	ask_value TAILSCALE "$tailscale"
+
+	read -r -d '' ask_head <<'HEAD' || true
+# A kernel argument "name=value" arrives here as an environment variable. Drop all
+# FA_ASK_ names, so no argument can set a value or a test override of ask.sh.
+unset "${!FA_ASK_@}"
+# The installer has no base64 command, but it has Python.
+val() { printf '%s' "$1" | python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))'; }
+HEAD
+	ask_section="$nl$nl# The install screen. It asks for the host name and the disk, and writes the files of"
+	ask_section+="$nl# the two include lines above.$nl%pre --interpreter /bin/bash --erroronfail$nl"
+	ask_section+="$ask_head$nl$ask_values$(<kickstart/ask.sh)$nl%end"
+fi
+
 # --- Fill the template
 out_dir="${OUT_DIR:-.state}"
 [[ "$out_dir" == /* ]] || out_dir="$orig_dir/$out_dir"
-out="$out_dir/$host.ks"
+out="$out_dir/$out_name.ks"
 mkdir -p "$out_dir"
 umask 077
 tmp="$(mktemp "$out_dir/.render.XXXXXX")"
 trap 'rm -f -- "$tmp"' EXIT
 
 tpl="$(<kickstart/fedora-agentic.ks.tmpl)"
-tpl="${tpl//@@HOSTNAME@@/$host}"
-tpl="${tpl//@@DISK@@/$disk}"
+tpl="${tpl//@@NETWORK_LINE@@/$network_line}"
+tpl="${tpl//@@DISK_LINE@@/$disk_line}"
 tpl="${tpl//@@SWAP_LINE@@/$swap_line}"
 tpl="${tpl//@@ADMIN_USER@@/$admin}"
 tpl="${tpl//@@USER_PASSWORD@@/$user_password}"
@@ -213,6 +265,8 @@ tpl="${tpl//@@OSTREE_OPTS@@/$ostree_opts}"
 tpl="${tpl//@@END_ACTION@@/$end_action}"
 tpl="${tpl//@@PRE_BODY@@/$pre_body}"
 tpl="${tpl//@@POST_BODY@@/$post_body}"
+# The token goes with its line break, so an empty section leaves no empty line.
+tpl="${tpl//$'\n'@@ASK_SECTION@@/$ask_section}"
 # Last, because an SSH key comment may hold any text, also a token.
 tpl="${tpl//@@SSHKEY_LINES@@/$sshkey_lines}"
 printf '%s\n' "$tpl" >"$tmp"

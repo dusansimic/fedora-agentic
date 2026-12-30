@@ -6,11 +6,11 @@ text
 lang en_US.UTF-8
 keyboard us
 timezone UTC --utc
-network --bootproto=dhcp --activate --hostname=@@HOSTNAME@@
+@@NETWORK_LINE@@
 
 # Only this disk is used. Other disks stay untouched (clearpart --all applies
 # to every disk that ignoredisk allows).
-ignoredisk --only-use=@@DISK@@
+@@DISK_LINE@@
 zerombr
 clearpart --all --initlabel --disklabel=gpt
 reqpart --add-boot
@@ -43,6 +43,7 @@ put() {
 }
 @@PRE_BODY@@
 %end
+@@ASK_SECTION@@
 
 # %post runs in the new system. The secrets stay in 0600 files. Shell tracing
 # and --log are off here on purpose: a log would show secret values.

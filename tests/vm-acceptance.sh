@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VM acceptance test. Runs on the host against the VM from `mise run vm:up`.
+# VM acceptance test. Runs on the host against the VM from `mise run vm:up` or `vm:iso`.
 # Real VPN keys and T3 Code are tested by hand.
 # The last checks change the VM: they push signed images to the test registry,
 # stage an update and reboot once. After them the VM runs a derived image, not the
@@ -132,6 +132,14 @@ t_firstboot_sig() {
 
 t_running() {
 	wait_running
+}
+
+# The host name that the ISO test typed on the install screen (vm.sh iso-up).
+t_hostname() {
+	local got
+	got="$(admin 'hostnamectl --static')"
+	echo "hostname: $got"
+	[[ "$got" == "$(<"$vm_dir/expected-hostname")" ]]
 }
 
 t_versions() {
@@ -316,13 +324,19 @@ t_tailscale() {
 # stdin, because sudo logs the command line to the journal.
 t_secrets() {
 	local marker value b64 b64n out rc=0 dir=/etc/fedora-agentic/secrets
+	out="$(admin 'sudo find /root /var/roothome -maxdepth 1 -name "*ks.cfg"')"
+	echo "kickstart copies: [$out]"
+	[[ -z "$out" ]]
+	# An install without VPN values (vm.sh iso-up) writes no secrets directory.
+	if [[ ! -f "$vm_dir/vpn-value" ]]; then
+		echo "no VPN values: $dir must not exist"
+		admin "sudo test ! -e $dir"
+		return
+	fi
 	marker="$(<"$vm_dir/vpn-marker")"
 	value="$(<"$vm_dir/vpn-value")"
 	b64="$(printf '%s' "$value" | base64 -w0)"
 	b64n="$(printf '%s\n' "$value" | base64 -w0)"
-	out="$(admin 'sudo find /root /var/roothome -maxdepth 1 -name "*ks.cfg"')"
-	echo "kickstart copies: [$out]"
-	[[ -z "$out" ]]
 	out="$(printf '%s\n' "$marker" "$b64" "$b64n" |
 		admin 'sudo grep -rlF -D skip --exclude-dir=secrets -f - /sysroot /boot')" || rc=$?
 	echo "grep rc=$rc: [$out]"
@@ -691,6 +705,7 @@ EOF
 check "1 booted image is ours" t_image
 check "1b first-boot unit staged a verified image" t_firstboot_sig
 check "1c system running (no failed units)" t_running
+[[ ! -f "$vm_dir/expected-hostname" ]] || check "1d hostname is the typed one" t_hostname
 check "2 tool versions" t_versions
 check "3 services + firewalld trusted zone" t_services
 check "4a create users erin/bob/carol" t_create_users

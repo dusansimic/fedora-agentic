@@ -12,7 +12,7 @@ It targets a headless, always-on server.
 Users connect over SSH or T3 Code and run coding agents there.
 CI builds two channels, `stable` and `latest`. See [Channels and tags](#channels-and-tags).
 A CI job rebuilds both channels every day and signs them with cosign.
-You install a host with the Fedora netinst ISO and a Kickstart file.
+You install a host with an installer ISO that you build with one command.
 
 ### What is in the image
 
@@ -75,9 +75,13 @@ Each build also pushes a unique tag `sha-<short sha>-<channel>`.
 
 ## Install
 
-The install uses the standard Fedora netinst ISO and a Kickstart file.
-Anaconda (the Fedora installer) installs the image in one boot.
-Our own ISO is future work ([issue #2](https://github.com/dusansimic/fedora-agentic/issues/2)).
+Anaconda (the Fedora installer) installs the image in one boot. There are two methods:
+
+- **Installer ISO:** you type the hostname and select the disk at the machine. Use this for most installs.
+- **Kickstart file:** the hostname and the disk are in the file. Use this for an install without questions.
+
+Both methods download the image from the registry, so the host needs a wired network with DHCP.
+An ISO for an offline install is future work ([issue #2](https://github.com/dusansimic/fedora-agentic/issues/2)).
 
 ### Prerequisites (maintainer, one time)
 
@@ -96,7 +100,35 @@ Do these steps once, before the first CI build.
 CI builds and tests the image without these. It does not publish until both `keys/cosign.pub` and the `SIGNING_SECRET` secret exist, and it shows a warning on the run.
 The Kickstart file checks the image signature by default (`SIGNED=1`). It needs `keys/cosign.pub`.
 
-### Install a new host
+### Install a new host with the ISO
+
+1. Build the ISO on your workstation:
+
+   ```sh
+   mise run iso --ssh-key-file ~/.ssh/id_ed25519.pub
+   ```
+
+   To join NetBird or Tailscale on first boot, give the keys to the same command.
+   The word `ask` opens a hidden question, so the key does not go into the shell history:
+
+   ```sh
+   mise run iso --ssh-key-file ~/.ssh/id_ed25519.pub \
+     --netbird-setup-key ask --netbird-management-url https://netbird.example.org \
+     --tailscale-auth-key ask
+   ```
+
+   The ISO goes to `.state/iso/`. Without keys, the host joins nothing, and the installer does not ask.
+2. Write the ISO to a USB stick. The command is at the end of the build output.
+3. Boot the target machine from the stick in UEFI mode.
+4. Type the hostname. Select the disk by its number. Type `erase` to start.
+   **The install erases this disk completely.** Other disks stay untouched.
+5. Wait for the reboot. Log in as the admin user (`alice` by default) and run `bootc status`.
+
+**An ISO with VPN keys is a secret.** If you lose the stick, revoke the keys.
+Use a one-use key for one host and a reusable key for more hosts.
+See [kickstart/README.md](kickstart/README.md#installer-iso) for all settings.
+
+### Install a new host with a Kickstart file
 
 **WARNING: the install erases the target disk completely.**
 
@@ -204,7 +236,13 @@ It enables linger, so user services and tmux sessions run after logout.
 The service `fedora-agentic-vpn-join` joins Tailscale and NetBird at boot.
 It starts only if a file exists in `/etc/fedora-agentic/secrets/`.
 The service deletes a key file after a successful join.
-If a join fails, the service keeps the file and retries every 30 seconds, at most 5 times per hour.
+If a join fails, the service keeps the file and tries again.
+It makes 5 attempts in total. The wait grows: about 30 s, 1.5 min, 5 min and 15 min.
+After a reboot, it makes 5 new attempts if a key file is still there.
+
+After the fifth failure, the service stops in the `failed` state.
+The journal gets an error.
+You see a notice when you log in with SSH and on the console.
 
 | File | Content |
 | --- | --- |
@@ -215,7 +253,13 @@ If a join fails, the service keeps the file and retries every 30 seconds, at mos
 
 The Kickstart file writes these files for you (`TAILSCALE_AUTHKEY`, `NETBIRD_SETUPKEY`, ...).
 You can also create them by hand with mode 0600 and owner root.
-Then run `sudo systemctl restart fedora-agentic-vpn-join`.
+Then run this command. It also tries again after a failure:
+
+```sh
+sudo systemctl reset-failed fedora-agentic-vpn-join && sudo systemctl restart fedora-agentic-vpn-join
+```
+
+`reset-failed` sets the attempt count to zero.
 Check the log with `journalctl -u fedora-agentic-vpn-join`.
 
 To join by hand:
@@ -429,9 +473,10 @@ mise.toml              dev tools and tasks
 build_files/NN-*.sh    build steps, run in order. 99-cleanup.sh runs last
 system_files/          copied to / in the image
 keys/cosign.pub        public signing key (maintainer adds it)
-kickstart/             Kickstart template and README
-scripts/               channel.sh, ports.sh, render-kickstart.sh, vm.sh
-tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, vm-acceptance.sh
+kickstart/             Kickstart template, ask.sh (install screen) and README
+containers/iso-builder image with the tools for the ISO build
+scripts/               channel.sh, ports.sh, render-kickstart.sh, iso.sh, build-iso.sh, vm.sh
+tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, ask.sh, iso-args.sh, vm-acceptance.sh
 .github/workflows/     CI build, test, push, sign
 ```
 
@@ -442,15 +487,19 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 | Task | Action |
 | --- | --- |
 | `build [tag] [--channel stable\|latest]` | Build the image as `localhost/fedora-agentic:<dir-name>` (`<dir-name>-latest` for `latest`). |
-| `lint` | shellcheck, shfmt, ruff, hadolint, [arbitre](https://arbitre.jdx.dev), taplo, and the Kickstart render test with `ksvalidator`. |
+| `lint` | shellcheck, shfmt, ruff, hadolint, [arbitre](https://arbitre.jdx.dev), taplo, and the tests of `test:kickstart` and `test:iso`. |
 | `test:unit` | Python unit tests in `tests/unit/`. They need no X, systemd or root. |
 | `test:smoke [tag] [--channel stable\|latest]` | Run `tests/container-smoke.sh` in the local image. |
 | `test:kickstart` | Test `scripts/render-kickstart.sh` (no root, no network). |
+| `test:iso` | Test the install screen and the values of `iso` (no root, no network). |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
 | `kickstart` | Render `.state/<hostname>.ks`. See [kickstart/README.md](kickstart/README.md). |
+| `iso [flags]` | Build an installer ISO in `.state/iso/`. See `mise run iso --help` and [kickstart/README.md](kickstart/README.md#installer-iso). |
 | `vm:registry [tag] [--channel stable\|latest]` | Start a local registry (rootless Podman). Push the local image to it and sign it with a throwaway key. |
 | `vm:up [tag] [--channel stable\|latest]` | Install a VM from the Fedora 45 installer with Kickstart (unattended). Then boot it. |
 | `vm:refuse [tag] [--channel stable\|latest]` | Try to install an unsigned image. The installer must refuse it. Uses its own disk files. |
+| `vm:iso [tag] [--channel stable\|latest]` | Like `vm:up`, but install with the real installer ISO. The test types the answers. |
+| `vm:iso-keys [tag] [--channel stable\|latest]` | Install an ISO with false VPN keys and test the failed join. Uses its own disk files. |
 | `vm:ssh` | SSH into the VM as `alice` with a throwaway key. |
 | `vm:test` | Run `tests/vm-acceptance.sh` against the VM. |
 | `vm:down [--purge]` | Stop the VM and registry. `--purge` removes the VM state. It keeps the installer cache. |
@@ -465,6 +514,10 @@ the wait time and SELinux. `tests/lib/mcp-client.py` calls the desktop tools in 
 ```sh
 mise run build && mise run test:smoke
 mise run vm:registry && mise run vm:up && mise run vm:test
+mise run vm:down
+
+# The same with the installer ISO
+mise run vm:registry && mise run vm:iso && mise run vm:test
 mise run vm:down
 ```
 

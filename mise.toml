@@ -63,7 +63,7 @@ _GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
 '''
 
 [tasks.lint]
-description = "shellcheck, shfmt, ruff, hadolint, arbitre, taplo, Kickstart render test"
+description = "shellcheck, shfmt, ruff, hadolint, arbitre, taplo, Kickstart, install screen and ISO tests"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -82,7 +82,7 @@ while IFS= read -r -d '' f; do
   elif [[ "$f" == tests/*.py ]]; then
     py+=("$f")
   fi
-done < <(find build_files tests scripts system_files -type f -print0)
+done < <(find build_files kickstart tests scripts system_files -type f -print0)
 if [[ -n "${sh[*]:-}" ]]; then
   shellcheck "${sh[@]}"
   shfmt -d -i 0 -ci "${sh[@]}"
@@ -91,12 +91,20 @@ if [[ -n "${py[*]:-}" ]]; then
   ruff check "${py[@]}"
   ruff format --check "${py[@]}"
 fi
-hadolint Containerfile
+hadolint Containerfile containers/*/Containerfile
 if compgen -G ".github/workflows/*.y*ml" >/dev/null; then arbitre; fi
 taplo check mise.toml
 # Renders sample Kickstart files (SIGNED=0 and 1) and runs ksvalidator on them.
 command -v ksvalidator >/dev/null || { echo 'ksvalidator not found' >&2; exit 1; }
-tests/kickstart-render.sh >/dev/null
+# The three tests have separate temporary directories, so they run in parallel.
+pids=()
+for t in kickstart-render ask iso-args; do
+  tests/$t.sh >/dev/null &
+  pids+=($!)
+done
+rc=0
+for p in "${pids[@]}"; do wait "$p" || rc=1; done
+exit "$rc"
 '''
 
 [tasks."test:unit"]
@@ -142,6 +150,24 @@ echo "WARNING: the install erases the target disk completely."
 description = "Test scripts/render-kickstart.sh (host only, no root, no network)"
 run = "tests/kickstart-render.sh"
 
+[tasks."test:iso"]
+description = "Test the install screen and the values of the iso task (host only, no root, no network)"
+run = ["tests/ask.sh", "tests/iso-args.sh"]
+
+[tasks.iso]
+description = "Build an installer ISO. It asks for the hostname and the disk at the install (see kickstart/README.md)"
+interactive = true
+quiet = true
+usage = '''
+flag "--ssh-key-file <file>" help="SSH public keys of the admin user (or SSH_KEY_FILE, SSH_KEYS)"
+flag "--netbird-setup-key <key>" help="NetBird setup key, or 'ask' for a hidden question (or NETBIRD_SETUPKEY)"
+flag "--netbird-management-url <url>" help="NetBird management URL (or NETBIRD_MANAGEMENT_URL)"
+flag "--tailscale-auth-key <key>" help="Tailscale auth key, or 'ask' for a hidden question (or TAILSCALE_AUTHKEY)"
+flag "--tailscale-args <args>" help="Extra 'tailscale up' arguments. Use --tailscale-args=... (or TAILSCALE_ARGS)"
+flag "--channel <channel>" help="Image channel: stable or latest" default="stable"
+'''
+run = "scripts/iso.sh"
+
 [tasks."vm:registry"]
 description = "Start the local registry (rootless podman), push the local image and sign it with a throwaway key"
 usage = '''
@@ -176,6 +202,30 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 exec scripts/vm.sh refuse ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
+'''
+
+[tasks."vm:iso"]
+description = "Like vm:up, but install with the installer ISO and type the answers on its screen"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec scripts/vm.sh iso-up ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
+'''
+
+[tasks."vm:iso-keys"]
+description = "Install an ISO with FAKE VPN keys and test the failing join (own disks, removed at the end)"
+usage = '''
+arg "[tag]" help="Image tag" default=""
+flag "--channel <channel>" help="Base channel: stable or latest" default="stable"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+exec scripts/vm.sh iso-keys ${usage_tag:+"$usage_tag"} --channel "${usage_channel:-stable}"
 '''
 
 [tasks."vm:ssh"]
