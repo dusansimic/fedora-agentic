@@ -8,6 +8,8 @@ Run the script with `mise run kickstart`. The file goes to `.state/<hostname>.ks
 **WARNING: the install erases the target disk completely.**
 Set `DISK` with care. Other disks stay untouched.
 
+To type the hostname and select the disk at the machine, build an [installer ISO](#installer-iso) instead.
+
 ## Variables
 
 | Variable | Default | Meaning |
@@ -53,6 +55,43 @@ The install takes one boot. After it, the host is ready for SSH login with the a
 
 After the install, remove the USB stick with the installer and the `OEMDRV` stick.
 **If the host boots from the installer again, it finds `ks.cfg` and erases the disk again.**
+
+## Installer ISO
+
+`mise run iso` puts a Kickstart file into the Fedora netinst ISO.
+At the install, a screen asks for the hostname and the disk. Nothing has a default,
+and nothing is erased before you type `erase`.
+If the USB stick stays in the host, the installer waits at the first question.
+
+Each value comes from the flag, then from the variable, then from the default.
+
+| Flag | Variable | Meaning |
+| --- | --- | --- |
+| `--ssh-key-file` | `SSH_KEY_FILE`, `SSH_KEYS` | Required. SSH public keys of the admin user |
+| `--netbird-setup-key` | `NETBIRD_SETUPKEY` | NetBird setup key, or `ask` for a hidden question |
+| `--netbird-management-url` | `NETBIRD_MANAGEMENT_URL` | NetBird management URL. Without it: the NetBird cloud |
+| `--tailscale-auth-key` | `TAILSCALE_AUTHKEY` | Tailscale auth key, or `ask` |
+| `--tailscale-args` | `TAILSCALE_ARGS` | Extra `tailscale up` arguments. Write `--tailscale-args=--login-server=URL` with `=` |
+| `--channel` | | `stable` (default) or `latest` |
+
+`IMAGE_REF`, `ADMIN_USER`, `PASSWORD_HASH`, `SWAP_SIZE`, `SIGNED`, `COSIGN_PUB`, `SIGNED_IDENTITY`
+and `END_ACTION` work as in the table above. `IMAGE_REF` wins over `--channel`.
+`DISK` and `INSTALL_HOSTNAME` are refused. `ISO_OUT` sets the output file (absolute path).
+
+- **VPN join:** with a key, the host joins on first boot with the hostname that you typed.
+  Without a key, it joins nothing. A URL or arguments without a key stop the build.
+- **Key expiry:** after a key expires, the ISO still installs, but the host does not join.
+- **Image check:** with `SIGNED=1`, the build first checks that the image is public and signed.
+- **Disks:** the disk needs the swap size plus 32 GiB. USB, removable and read-only disks cannot be selected.
+- **Firmware:** the ISO is tested with UEFI only.
+
+The build checks the signature and the checksum of the Fedora ISO, and keeps it in `.state/installer/`.
+The work runs in a container without root (`scripts/build-iso.sh`).
+`mkksiso` cannot update the UEFI boot image without root. The script repairs this image and reads it back.
+Without this repair, the host starts the normal Fedora installer.
+
+`iso` calls `render-kickstart.sh` with `ASK_AT_INSTALL=1`.
+Then `ask.sh` runs as a `%pre` script and writes the hostname and disk lines.
 
 ## Warnings
 
@@ -106,4 +145,6 @@ IMAGE_REF=10.0.2.2:5000/fedora-agentic:int SIGNED_IDENTITY=127.0.0.1:5000/fedora
 ## Tests
 
 `mise run test:kickstart` tests the script with good and bad values. It needs no root and no network.
-`mise run lint` runs this test too. It also validates sample files with `ksvalidator`.
+`mise run test:iso` tests the install screen and the values of `mise run iso`.
+`mise run lint` runs these tests too. It also validates sample files with `ksvalidator`.
+`mise run vm:iso` and `mise run vm:iso-keys` test the real ISO in a VM (see the main README).
