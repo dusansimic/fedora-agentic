@@ -59,7 +59,7 @@ After the install, remove the USB stick with the installer and the `OEMDRV` stic
 ## Installer ISO
 
 `mise run iso` puts a Kickstart file into the Fedora netinst ISO.
-At the install, a screen asks for the hostname and the disk. Nothing has a default,
+At the install, a window asks for the hostname and the disk. Nothing has a default,
 and nothing is erased before you type `erase`.
 If the USB stick stays in the host, the installer waits at the first question.
 
@@ -91,7 +91,20 @@ The work runs in a container without root (`scripts/build-iso.sh`).
 Without this repair, the host starts the normal Fedora installer.
 
 `iso` calls `render-kickstart.sh` with `ASK_AT_INSTALL=1`.
-Then `ask.sh` runs as a `%pre` script and writes the hostname and disk lines.
+Then a `%pre` script writes three files to `/run/fa-install/` and starts `launch.sh`.
+
+| File | Work |
+| --- | --- |
+| `launch.sh` | Starts `gnome-kiosk` (a display server in the Fedora installer) and `gui.py`. After an error it stops the display and starts `ask.sh` |
+| `gui.py` | The window (GTK 4, libadwaita). It has no rules: it calls `ask.sh` for each decision |
+| `ask.sh` | The text screen, and the rules for hostnames and disks. It writes the hostname and disk lines |
+
+- **Keyboard:** `Enter` in the hostname goes to the disks. The arrow keys move, `Space` selects.
+  `Ctrl+Enter` opens the confirmation, `Esc` closes it, and `Alt+H` goes to the hostname.
+- **Text screen:** it opens when there is no display, when the window fails, or with the kernel argument `fa.text`.
+- **Log:** `/tmp/fa-gui.log` in the installer. It holds no keys.
+- **New Fedora version:** the ISO build gives a warning when the installer has no GTK 4, libadwaita or `gnome-kiosk`.
+- **Commands:** the installer has no `timeout`, `pkill` or `base64`. Do not use them in these files.
 
 ## Warnings
 
@@ -145,6 +158,7 @@ IMAGE_REF=10.0.2.2:5000/fedora-agentic:int SIGNED_IDENTITY=127.0.0.1:5000/fedora
 ## Tests
 
 `mise run test:kickstart` tests the script with good and bad values. It needs no root and no network.
-`mise run test:iso` tests the install screen and the values of `mise run iso`.
+`mise run test:iso` tests the text screen and the values of `mise run iso`.
 `mise run lint` runs these tests too. It also validates sample files with `ksvalidator`.
-`mise run vm:iso` and `mise run vm:iso-keys` test the real ISO in a VM (see the main README).
+`mise run test:gui` tests the window and `launch.sh` in a container. `FA_GUI_SHOTS=DIR` also saves screenshots.
+`mise run vm:iso`, `vm:iso-keys` and `vm:iso-fallback` test the real ISO in a VM (see the main README).

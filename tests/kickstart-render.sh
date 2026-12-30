@@ -248,9 +248,43 @@ first_pre() { awk '/^%pre / {on = 1} on {print} on && /^%end$/ {exit}' <<<"$1"; 
 ask_pre() { awk '/^%pre / {n++; on = (n == 2); next} on && /^%end$/ {on = 0} on' "$ks"; }
 [[ "$(grep -c '^%pre --interpreter /bin/bash --erroronfail$' "$ks")" == 2 && "$(grep -c '^%end$' "$ks")" == 3 ]] && ok "two %pre sections" || bad "two %pre sections"
 ask_pre | bash -n && ok "install screen script parses" || bad "install screen script parses"
-[[ "$(ask_pre | sed -n '/^#!/,$p')" == "$(<kickstart/ask.sh)" ]] && ok "ask.sh is embedded unchanged" || bad "ask.sh is embedded unchanged"
+screen_files=(ask.sh gui.py launch.sh)
+# app_file NAME: the decoded content of an embedded file. Fails if there is none.
+app_file() {
+	local b64
+	b64="$(ask_pre | awk -v n="$1" '$1 == "put_app" && $2 == n && NF == 3 {print $3; f = 1} END {exit !f}')" || return 1
+	printf '%s' "$b64" | base64 -d
+}
+for f in "${screen_files[@]}"; do
+	app_file "$f" | cmp -s - "kickstart/$f" && ok "$f is embedded byte-exact" || bad "$f is embedded byte-exact"
+done
+[[ "$(ask_pre | grep -c '^put_app ')" == 3 ]] && ok "three embedded files" || bad "three embedded files"
 # A "%" at the start of a line can end a section. "@@" looks like a token.
-grep -qE '^%|@@' kickstart/ask.sh && bad "ask.sh has a line that the renderer or Anaconda can misread" || ok "ask.sh is safe to embed"
+ask_pre | grep -E '^[[:space:]]*%|@@' >/dev/null && bad "install screen has a line that Anaconda can misread" || ok "install screen has no %-line or token"
+[[ "$(ask_pre | grep -v '^#' | head -n 1)" == 'unset "${!FA_ASK_@}"' ]] && ok "FA_ASK_ names are dropped first" || bad "FA_ASK_ names are dropped first"
+[[ "$(ask_pre | tail -n 1)" == 'exec bash "$fa_dir/launch.sh"' && "$(ask_pre | grep -c '^fa_dir=/run/fa-install$')" == 1 ]] && ok "runs launch.sh from /run/fa-install" || bad "runs launch.sh from /run/fa-install"
+
+# A missing file stops the render with a clear message.
+mkdir -p "$work/repo"
+cp -R scripts kickstart "$work/repo/"
+for f in "${screen_files[@]}"; do
+	rm -- "$work/repo/kickstart/$f"
+	render="$work/repo/scripts/render-kickstart.sh"
+	if render ASK_AT_INSTALL=1 DISK=; then
+		bad "render without $f did not fail"
+	elif [[ "$err" == *"install screen file is missing or empty: kickstart/$f"* && ! -e "$work/out$n" ]]; then
+		ok "render without $f fails with a clear error"
+	else
+		bad "render without $f: $err"
+	fi
+	render=scripts/render-kickstart.sh
+	cp "kickstart/$f" "$work/repo/kickstart/"
+done
+rm -- "$work/repo/kickstart/launch.sh"
+render="$work/repo/scripts/render-kickstart.sh"
+expect_ok "without the install screen, its files are not needed" SIGNED=0
+render=scripts/render-kickstart.sh
+expect_ok "install screen" ASK_AT_INSTALL=1 DISK=
 
 # value NAME: the decoded value that the renderer gives to ask.sh.
 value() {
@@ -286,6 +320,9 @@ decoded="$(ask_pre | { grep -oE "val '[A-Za-z0-9+/=]*'" || true; } | cut -d"'" -
 	printf '%s' "$b" | base64 -d
 	echo
 done)"
+for f in "${screen_files[@]}"; do
+	decoded+="$(app_file "$f")" || bad "no embedded $f"
+done
 for s in "${secrets[@]}"; do
 	if [[ "$(ask_pre)" == *"$s"* || "$(ask_pre)" == *"$(printf '%s' "$s" | base64 | tr -d '\n')"* || "$decoded" == *"$s"* ]]; then
 		bad "a key is in the install screen: $s"
@@ -302,25 +339,28 @@ grep -qF 'a @@ASK_SECTION@@ %include x"' "$ks" && ok "token in an SSH key commen
 [[ "$(grep -c '^%pre ' "$ks")" == 2 && "$(grep -c '^%post ' "$ks")" == 1 && "$(grep -c '^%end$' "$ks")" == 3 ]] && ok "hostile URL keeps the section structure" || bad "hostile URL keeps the section structure"
 ask_pre | bash -n && ok "hostile values: script parses" || bad "hostile values: script parses"
 
-# Run the rendered script, as the installer does. Files replace /dev and /tmp, and
-# false tools replace the hardware. The environment plays a hostile kernel command line.
+# Run the rendered script, as the installer does. Files replace /dev, /run and /tmp,
+# and false tools replace the hardware. The environment plays a hostile kernel
+# command line. "fa.text" selects the text screen.
 sim="$work/sim"
 mkdir -p "$sim/bin" "$sim/out"
-for tool in chvt udevadm; do
+for tool in chvt udevadm systemctl journalctl; do
 	printf '#!/bin/sh\nexit 0\n' >"$sim/bin/$tool"
 done
 printf '#!/bin/sh\necho %s\n' "'KNAME=\"vda\" PKNAME=\"\" TYPE=\"disk\" RM=\"0\" RO=\"0\" TRAN=\"\" ROTA=\"1\" SIZE=\"64424509440\" FSTYPE=\"\" LABEL=\"\" MODEL=\"\"'" >"$sim/bin/lsblk"
 chmod +x "$sim/bin/"*
 printf 'agent1\n1\nerase\n' >"$sim/in"
-ask_pre | sed -e "s|:-/dev/tty8}|:-$sim/TTY}|" -e "s|:-/tmp}|:-$sim/out}|" -e "s|:-/dev/kmsg}|:-$sim/kmsg}|" |
-	sed -e "s|FA_ASK_TTY_IN:-$sim/TTY|FA_ASK_TTY_IN:-$sim/in|" -e "s|FA_ASK_TTY_OUT:-$sim/TTY|FA_ASK_TTY_OUT:-$sim/screen|" >"$sim/pre.sh"
+echo 'inst.ks=hd:LABEL=x:/installer.ks inst.text fa.text quiet' >"$sim/cmdline"
+# The test overrides go in after the rendered script dropped all FA_ASK_ names.
+overrides="export FA_ASK_TTY_IN=$sim/in FA_ASK_TTY_OUT=$sim/screen FA_ASK_OUT_DIR=$sim/out FA_ASK_KMSG=$sim/kmsg FA_ASK_CMDLINE=$sim/cmdline"
+ask_pre | sed -e "s|^fa_dir=/run/fa-install\$|fa_dir=$sim/run|" -e "s|^exec bash |$overrides\\nexec bash |" >"$sim/pre.sh"
 # Never run it with a real path left in it.
-if grep -qE ':-/(dev/[a-z0-9]+|tmp)\}' "$sim/pre.sh"; then
+if ! grep -qxF "fa_dir=$sim/run" "$sim/pre.sh" || ! grep -qxF "$overrides" "$sim/pre.sh" || grep -qF /run/fa-install "$sim/pre.sh"; then
 	bad "cannot prepare the simulated run"
 else
 	rc=0
 	env -i PATH="$sim/bin:$PATH" FA_ASK_IMAGE=evil FA_ASK_MIN_BYTES=1 FA_ASK_TTY_IN=/dev/null FA_ASK_TTY_OUT=/dev/null \
-		FA_ASK_OUT_DIR=/nonexistent FA_ASK_KMSG=/dev/null FA_ASK_LSBLK_CMD=false \
+		FA_ASK_OUT_DIR=/nonexistent FA_ASK_KMSG=/dev/null FA_ASK_LSBLK_CMD=false FA_ASK_CMDLINE=/dev/null \
 		timeout 20 bash "$sim/pre.sh" >/dev/null 2>"$sim/stderr" || rc=$?
 	if ((rc == 0)) && [[ "$(<"$sim/out/fa-network.ks")" == "network --bootproto=dhcp --activate --hostname=agent1" &&
 		"$(<"$sim/out/fa-disk.ks")" == "ignoredisk --only-use=vda" ]]; then
@@ -328,6 +368,10 @@ else
 	else
 		bad "rendered script: rc=$rc $(<"$sim/stderr")"
 	fi
+	[[ "$(stat -c %a "$sim/run" "$sim/run/ask.sh" "$sim/run/gui.py" "$sim/run/launch.sh" | tr '\n' ' ')" == "700 700 700 700 " ]] && ok "the screen files and their directory are 0700" || bad "screen file modes"
+	for f in "${screen_files[@]}"; do
+		cmp -s "$sim/run/$f" "kickstart/$f" && ok "rendered script decodes $f byte-exact" || bad "rendered script decodes $f"
+	done
 	grep -qF 'Image     : ghcr.io/dusansimic/fedora-agentic:stable (signature checked)' "$sim/screen" && ok "rendered script shows the real image" || bad "rendered script shows the real image"
 	grep -qF 'joins on first boot (https://x/"' "$sim/screen" && ok "rendered script shows the URL" || bad "rendered script shows the URL"
 	grep -q $'\x1b' "$sim/screen" && bad "escape byte on the screen" || ok "no escape byte on the screen"

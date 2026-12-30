@@ -120,8 +120,15 @@ The Kickstart file checks the image signature by default (`SIGNED=1`). It needs 
    The ISO goes to `.state/iso/`. Without keys, the host joins nothing, and the installer does not ask.
 2. Write the ISO to a USB stick. The command is at the end of the build output.
 3. Boot the target machine from the stick in UEFI mode.
-4. Type the hostname. Select the disk by its number. Type `erase` to start.
+4. A window opens. Type the hostname, select the disk and click **Install…**. Type `erase` to start.
    **The install erases this disk completely.** Other disks stay untouched.
+   Then the installer shows its progress as text.
+
+   ![The install window with the hostname, the disks and the values of the ISO](assets/install-screen.png)
+
+   If the window cannot open, a text screen asks the same questions.
+   If the screen stays black, restart the machine and force the text screen:
+   press `e` in the boot menu, add `fa.text` to the end of the `linux` line, and press `Ctrl+X`.
 5. Wait for the reboot. Log in as the admin user (`alice` by default) and run `bootc status`.
 
 **An ISO with VPN keys is a secret.** If you lose the stick, revoke the keys.
@@ -473,10 +480,11 @@ mise.toml              dev tools and tasks
 build_files/NN-*.sh    build steps, run in order. 99-cleanup.sh runs last
 system_files/          copied to / in the image
 keys/cosign.pub        public signing key (maintainer adds it)
-kickstart/             Kickstart template, ask.sh (install screen) and README
+kickstart/             Kickstart template, install screen (launch.sh, gui.py, ask.sh) and README
 containers/iso-builder image with the tools for the ISO build
+containers/gui-test    image with GTK and a headless display for test:gui
 scripts/               channel.sh, ports.sh, render-kickstart.sh, iso.sh, build-iso.sh, vm.sh
-tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, ask.sh, iso-args.sh, vm-acceptance.sh
+tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, ask.sh, gui.sh + gui/, launch.sh, iso-args.sh, vm-acceptance.sh
 .github/workflows/     CI build, test, push, sign
 ```
 
@@ -491,15 +499,17 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 | `test:unit` | Python unit tests in `tests/unit/`. They need no X, systemd or root. |
 | `test:smoke [tag] [--channel stable\|latest]` | Run `tests/container-smoke.sh` in the local image. |
 | `test:kickstart` | Test `scripts/render-kickstart.sh` (no root, no network). |
-| `test:iso` | Test the install screen and the values of `iso` (no root, no network). |
+| `test:iso` | Test the text install screen and the values of `iso` (no root, no network). |
+| `test:gui` | Test the install window and its launcher in a container (rootless Podman, no VM). |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
 | `kickstart` | Render `.state/<hostname>.ks`. See [kickstart/README.md](kickstart/README.md). |
 | `iso [flags]` | Build an installer ISO in `.state/iso/`. See `mise run iso --help` and [kickstart/README.md](kickstart/README.md#installer-iso). |
 | `vm:registry [tag] [--channel stable\|latest]` | Start a local registry (rootless Podman). Push the local image to it and sign it with a throwaway key. |
 | `vm:up [tag] [--channel stable\|latest]` | Install a VM from the Fedora 45 installer with Kickstart (unattended). Then boot it. |
 | `vm:refuse [tag] [--channel stable\|latest]` | Try to install an unsigned image. The installer must refuse it. Uses its own disk files. |
-| `vm:iso [tag] [--channel stable\|latest]` | Like `vm:up`, but install with the real installer ISO. The test types the answers. |
-| `vm:iso-keys [tag] [--channel stable\|latest]` | Install an ISO with false VPN keys and test the failed join. Uses its own disk files. |
+| `vm:iso [tag] [--channel stable\|latest]` | Like `vm:up`, but install with the real installer ISO. The test uses the install window. |
+| `vm:iso-keys [tag] [--channel stable\|latest]` | Install an ISO with false VPN keys through the text screen and test the failed join. Uses its own disk files. |
+| `vm:iso-fallback [tag] [--channel stable\|latest]` | Start the ISO without a display driver. The text screen must open. No install. |
 | `vm:ssh` | SSH into the VM as `alice` with a throwaway key. |
 | `vm:test` | Run `tests/vm-acceptance.sh` against the VM. |
 | `vm:down [--purge]` | Stop the VM and registry. `--purge` removes the VM state. It keeps the installer cache. |

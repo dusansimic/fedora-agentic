@@ -1,0 +1,19 @@
+# check=skip=InvalidDefaultArgInFrom
+# Tools for tests/gui.sh: the libraries of the installer and a headless display.
+# tests/gui.sh sets FEDORA_VERSION to STABLE_VERSION.
+ARG FEDORA_VERSION=45
+FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION}
+
+# No version pins: the libraries must match the Fedora release of the netinst ISO.
+# gobject-introspection gives cairo-1.0.typelib. sway, wtype and grim are the
+# display, the keyboard and the screenshots of the tests.
+# The copy of sway has no file capability: a rootless container cannot start a
+# program that has cap_sys_nice.
+# hadolint ignore=DL3041
+RUN dnf -y install --setopt=install_weak_deps=False \
+		gobject-introspection grim gtk4 libadwaita python3-gobject sway util-linux wtype \
+	&& dnf clean all \
+	&& cp /usr/bin/sway /usr/local/bin/sway
+
+# tests/launch.sh runs only where this is set: it writes files in system directories.
+ENV FA_GUI_TEST=1

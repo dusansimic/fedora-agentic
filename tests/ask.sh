@@ -297,6 +297,259 @@ answer agent1 1 erase
 has "NetBird cloud without a URL" 'NetBird   : joins on first boot (NetBird cloud)'
 extra=()
 
+# --- The commands for the window: disks, check-host, write
+
+# command_ ARG...: run a command of ask.sh. Sets $rc and $marks. stdout goes to
+# $case_dir/stdout. The terminal does not exist, so a command cannot open it.
+command_() {
+	rm -rf -- "$case_dir/stdout" "$case_dir/stderr" "$case_dir/kmsg" "$case_dir/screen"
+	mkdir -p "$case_dir/out"
+	rc=0
+	env -i PATH="$PATH" "${values[@]}" \
+		FA_ASK_TTY_IN="$case_dir/none/in" FA_ASK_TTY_OUT="$case_dir/screen" \
+		FA_ASK_LSBLK_CMD="cat $(printf '%q' "$work/lsblk")" \
+		FA_ASK_OUT_DIR="$case_dir/out" FA_ASK_KMSG="$case_dir/kmsg" "${extra[@]}" \
+		timeout 20 bash "$script" "$@" >"$case_dir/stdout" 2>"$case_dir/stderr" </dev/null || rc=$?
+	marks=""
+	[[ ! -e "$case_dir/kmsg" ]] || marks="$(<"$case_dir/kmsg")"
+}
+fresh() { rm -rf -- "$case_dir"; }
+# one_reason: stdout is exactly one line of printable ASCII.
+one_reason() {
+	[[ "$(wc -l <"$case_dir/stdout")" == 1 && -n "$(<"$case_dir/stdout")" ]] &&
+		! grep -q '[^ -~]' "$case_dir/stdout"
+}
+# refused NAME REASON: exit 1, the reason, no file, no marker.
+refused() {
+	if ((rc == 1)) && one_reason && [[ "$(<"$case_dir/stdout")" == *"$2"* && -z "$(ls -A "$case_dir/out")" && -z "$marks" ]]; then
+		ok "$1"
+	else
+		bad "$1: rc=$rc out=$(<"$case_dir/stdout") files=$(ls -A "$case_dir/out") marks=$marks"
+	fi
+}
+# disks_are NAME LINE...: "disks" prints exactly these lines.
+disks_are() {
+	local name="$1"
+	shift
+	command_ disks
+	: >"$work/expected"
+	(($# == 0)) || printf '%s\n' "$@" >"$work/expected"
+	if ((rc == 0)) && cmp -s "$case_dir/stdout" "$work/expected"; then
+		ok "$name"
+	else
+		bad "$name: rc=$rc $(cat -A "$case_dir/stdout")"
+	fi
+}
+# row_of FIELD...: a line of "disks".
+row_of() {
+	local IFS=$'\t'
+	printf '%s' "$*"
+}
+
+fresh
+usual_disks
+disks_are "disks: the usual disks" \
+	"$(row_of nvme0n1 1 931 'NVMe SSD' 'Samsung SSD 980' empty)" \
+	"$(row_of sda 1 3726 'SATA HDD' 'WDC WD40EFRX' '1 partition: ext4 "backup"')" \
+	"$(row_of sdb 0 29 USB 'USB Flash' 'cannot be used: USB disk')"
+[[ -z "$marks" && ! -e "$case_dir/screen" && -z "$(ls -A "$case_dir/out")" ]] && ok "disks: no marker, no screen, no file" || bad "disks: side effects"
+
+new_disks
+disks_are "disks: no disk, no output"
+
+new_disks
+disk sdb sata 0 100 SSD
+disk sda sata 1 100 HDD
+disk nvme10n1 nvme 0 100 N10
+disk nvme2n1 nvme 0 100 N2
+disk vda virtio 1 100
+disk vdb "" 1 100
+disk xvda "" 0 100
+disk sdc sas 0 100 SAS 0 0 ext4 data
+part nvme2n1 nvme2n1p1 vfat
+part nvme2n1 nvme2n1p2 ext4 backup
+part nvme10n1 nvme10n1p1
+disks_are "disks: all types, contents and natural order" \
+	"$(row_of nvme2n1 1 100 'NVMe SSD' N2 '2 partitions: vfat, ext4 "backup"')" \
+	"$(row_of nvme10n1 1 100 'NVMe SSD' N10 '1 partition')" \
+	"$(row_of sda 1 100 'SATA HDD' HDD empty)" \
+	"$(row_of sdb 1 100 'SATA SSD' SSD empty)" \
+	"$(row_of sdc 1 100 other SAS 'whole disk: ext4 "data"')" \
+	"$(row_of vda 1 100 virtio '' empty)" \
+	"$(row_of vdb 1 100 virtio '' empty)" \
+	"$(row_of xvda 1 100 other '' empty)"
+
+unusable_disks() {
+	new_disks
+	disk sda sata 0 500 'Read Only' 0 1
+	disk sdb sata 0 500 'Removable' 1
+	disk sdc usb 0 500 'Big USB'
+	disk sdd sata 0 40 'Small'
+	disk zram0 "" 0 64 "" 0 0 swap zram0
+	disk loop0 "" 0 64
+	disk mmcblk0 mmc 0 0 'Empty reader'
+	line sr0 "" rom 1 0 sata 1 "$((64 * gib))" iso9660 Fedora DVD
+	line 'sd a' "" disk 0 0 sata 0 "$min" "" "" ""
+	disk sde sata 0 500 'Good'
+}
+unusable_disks
+disks_are "disks: each unusable reason" \
+	"$(row_of sda 0 500 'SATA SSD' 'Read Only' 'cannot be used: read-only disk')" \
+	"$(row_of sdb 0 500 'SATA SSD' Removable 'cannot be used: removable disk')" \
+	"$(row_of sdc 0 500 USB 'Big USB' 'cannot be used: USB disk')" \
+	"$(row_of sdd 0 40 'SATA SSD' Small 'cannot be used: too small (needs 48 GiB)')" \
+	"$(row_of sde 1 500 'SATA SSD' Good empty)"
+
+new_disks
+disk sda sata 0 100 'E\x1b[2J\x09<b>&amp;'
+part sda sda1 ext4 'a\x09b\x0a<i>'
+disk sdb sata 0 100 "Raw${esc}]0;x"$'\x07\t'"model"
+part sdb sdb1 ext4 $'l\t'"${esc}[31m"
+disks_are "disks: hostile labels lose tabs and escapes, markup stays text" \
+	"$(row_of sda 1 100 'SATA SSD' 'E?[2J?<b>&amp;' '1 partition: ext4 "a?b?<i>"')" \
+	"$(row_of sdb 1 100 'SATA SSD' 'Raw?]0;x??model' '1 partition: ext4 "l??[31m"')"
+
+usual_disks
+extra=(FA_ASK_LSBLK_CMD=false)
+command_ disks
+((rc == 1)) && one_reason && ok "disks: a failed lsblk gives a reason" || bad "disks: failed lsblk rc=$rc"
+extra=()
+
+# check-host: the same rules and reasons as on the text screen.
+fresh
+for name in a A1 agent-1 agent1.example.org 1.2 "$label63" "${label63:0:62}.b"; do
+	command_ check-host "$name"
+	((rc == 0)) && [[ ! -s "$case_dir/stdout" ]] && ok "check-host accepts ${name@Q}" || bad "check-host accepts ${name@Q}: rc=$rc"
+done
+bad_host() { # NAME REASON
+	command_ check-host "$1"
+	((rc == 1)) && one_reason && [[ "$(<"$case_dir/stdout")" == *"$2"* && -z "$marks" ]] &&
+		ok "check-host refuses ${1@Q}" || bad "check-host refuses ${1@Q}: rc=$rc $(<"$case_dir/stdout")"
+}
+bad_host "" 'There is no default.'
+bad_host "${long64}c" 'Too long: 64 characters are the maximum.'
+for name in a_b 'a b' 'a/b' '../x' 'vda;reboot' 'a[$(id)]' 'x[$(touch '"$work"'/pwned)]' '$(id)' '*' $'a\tb' \
+	$'a\nb' $'agent1\n' $'agent1\nreboot' $'a\x1b[2J'; do
+	bad_host "$name" "Use only letters, digits, '-' and '.'."
+done
+for name in "${label63}a" -a a- a.-b .a a. a..b; do
+	bad_host "$name" 'Each part between dots'
+done
+[[ ! -e "$work/pwned" && ! -e "$case_dir/screen" ]] && ok "check-host runs nothing and opens no screen" || bad "check-host side effects"
+
+# write: success
+fresh
+new_disks
+disk vda "" 1 60
+disk vdc "" 1 60
+mkdir -p "$case_dir/out"
+echo old >"$case_dir/out/fa-network.ks"
+echo old >"$case_dir/out/fa-disk.ks"
+chmod 644 "$case_dir/out/"*
+command_ write iso-vm-7 vdc
+installed "write: the two files" iso-vm-7 vdc
+[[ "$(stat -c %a "$case_dir/out/fa-network.ks") $(stat -c %a "$case_dir/out/fa-disk.ks")" == "600 600" ]] && ok "write: files are 0600" || bad "write: files are 0600"
+[[ "$(find "$case_dir/out" -mindepth 1 | wc -l)" == 2 ]] && ok "write: no other file" || bad "write: $(ls -A "$case_dir/out")"
+[[ "$marks" == 'fa-ask: done disk=vdc' && ! -s "$case_dir/stdout" && ! -e "$case_dir/screen" ]] && ok "write: only the done marker" || bad "write: marks=$marks"
+
+# write: each refusal also removes the files of an earlier call.
+stale() {
+	fresh
+	mkdir -p "$case_dir/out"
+	echo old >"$case_dir/out/fa-network.ks"
+	echo old >"$case_dir/out/fa-disk.ks"
+}
+refuse_write() { # NAME HOST DISK REASON
+	stale
+	command_ write "$2" "$3"
+	refused "$1" "$4"
+}
+usual_disks
+refuse_write "write: empty host name" "" sda 'There is no default.'
+refuse_write "write: host name with a newline" $'agent1\nreboot' sda 'Use only letters'
+refuse_write "write: host name with a command" 'a[$(id)]' sda 'Use only letters'
+refuse_write "write: USB disk" agent1 sdb 'sdb cannot be used: USB disk'
+for name in "" 'vda;reboot' '../x' 'a[$(id)]' 'x[$(touch '"$work"'/pwned)]' $'sda\n' $'sda\nreboot' $'nvme0n1 sda' \
+	'*' 'sd?' '/dev/sda' 1 0 -1 '@' 'sda1' SDA; do
+	refuse_write "write: hostile disk ${name@Q}" agent1 "$name" 'the selected disk is not there'
+done
+[[ ! -e "$work/pwned" ]] && ok "write: an argument cannot run a command" || bad "write: an argument ran a command"
+
+unusable_disks
+refuse_write "write: read-only disk" agent1 sda 'read-only disk'
+refuse_write "write: removable disk" agent1 sdb 'removable disk'
+refuse_write "write: too small disk" agent1 sdd 'too small (needs 48 GiB)'
+refuse_write "write: hidden zram" agent1 zram0 'not there'
+refuse_write "write: hidden empty reader" agent1 mmcblk0 'not there'
+refuse_write "write: name with a space" agent1 'sd a' 'not there'
+
+# The disk vanishes between the list and the write, or changes.
+usual_disks
+command_ disks
+grep -q '^sda'$'\t''1' "$case_dir/stdout" && ok "the disk is in the list" || bad "the disk is in the list"
+new_disks
+disk nvme0n1 nvme 0 931
+refuse_write "write: the disk vanished" agent1 sda 'the selected disk is not there'
+new_disks
+disk sda usb 0 931
+refuse_write "write: the disk is not usable any more" agent1 sda 'sda cannot be used: USB disk'
+new_disks
+refuse_write "write: no disk at all" agent1 sda 'the selected disk is not there'
+
+usual_disks
+extra=(FA_ASK_LSBLK_CMD=false)
+refuse_write "write: a failed lsblk" agent1 sda 'cannot read the disks'
+
+# write: the files cannot be written.
+extra=(FA_ASK_OUT_DIR="$work/lsblk")
+fresh
+command_ write agent1 sda
+((rc == 1)) && one_reason && [[ -z "$marks" ]] && ok "write: the output directory is a file" || bad "write: out is a file rc=$rc"
+extra=(FA_ASK_OUT_DIR="$case_dir/none")
+command_ write agent1 sda
+((rc == 1)) && one_reason && [[ -z "$marks" && ! -e "$case_dir/none" ]] && ok "write: no output directory" || bad "write: no out dir rc=$rc"
+answer agent1 1 erase
+aborted "text screen: a failed write stops"
+extra=()
+if ((EUID)); then
+	fresh
+	mkdir -p "$case_dir/out"
+	chmod 500 "$case_dir/out"
+	command_ write agent1 sda
+	chmod 700 "$case_dir/out"
+	refused "write: unwritable output directory" 'cannot write the answer files'
+fi
+fresh
+mkdir -p "$case_dir/out/fa-disk.ks"
+command_ write agent1 sda
+((rc == 1)) && one_reason && [[ ! -e "$case_dir/out/fa-network.ks" && -z "$marks" ]] &&
+	ok "write: the second path is a directory" || bad "write: second path is a directory rc=$rc"
+# The second move fails after the first file is in place.
+mkdir -p "$work/badmv"
+printf '#!/bin/sh\ncase "$*" in *fa-disk.ks) exit 1 ;; esac\nexec %q "$@"\n' "$(command -v mv)" >"$work/badmv/mv"
+chmod +x "$work/badmv/mv"
+extra=(PATH="$work/badmv:$PATH")
+refuse_write "write: the second file fails, neither file stays" agent1 sda 'cannot write the answer files'
+extra=()
+
+# Wrong use: exit 2, and nothing happens.
+usual_disks
+wrong() {
+	fresh
+	command_ "$@"
+	((rc == 2)) && [[ ! -s "$case_dir/stdout" && -z "$(ls -A "$case_dir/out")" && -z "$marks" ]] &&
+		ok "exit 2: ${*@Q}" || bad "exit 2: ${*@Q} rc=$rc"
+}
+wrong ""
+wrong list
+wrong --help
+wrong disks x
+wrong check-host
+wrong check-host a b
+wrong write
+wrong write agent1
+wrong write agent1 sda x
+
 # --- The real terminal. A copy of the script uses files as /dev/tty8, and a false chvt.
 mkdir -p "$work/bin"
 printf '#!/bin/sh\necho "$1" >>"%s/chvt.log"\n' "$work" >"$work/bin/chvt"
@@ -339,6 +592,19 @@ real 2 agent1
 real 20 agent1 ""
 aborted "no disk: stops after Enter"
 [[ "$(tr '\n' ' ' <"$work/chvt.log")" == "8 1 " ]] && ok "no disk: back to VT 1" || bad "no disk: back to VT 1"
+
+# The commands never switch the VT and never open the terminal.
+usual_disks
+for args in disks 'check-host agent1' 'write agent1 sda'; do
+	rm -rf -- "$case_dir" "$work/chvt.log"
+	mkdir -p "$case_dir/out"
+	rc=0
+	# shellcheck disable=SC2086 # the words of $args are the arguments
+	env -i PATH="$work/bin:$PATH" "${values[@]}" FA_ASK_OUT_DIR="$case_dir/out" FA_ASK_KMSG="$case_dir/kmsg" \
+		timeout 20 bash "$work/real.sh" $args >/dev/null 2>"$case_dir/stderr" </dev/null || rc=$?
+	((rc == 0)) && [[ ! -e "$work/chvt.log" && ! -e "$case_dir/screen" ]] &&
+		ok "no VT switch and no terminal: $args" || bad "VT or terminal: $args (rc=$rc)"
+done
 
 if ((fails)); then
 	echo "$fails test(s) failed" >&2
