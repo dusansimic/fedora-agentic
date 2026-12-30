@@ -10,11 +10,15 @@ hash="$(printf '%s' "$root" | cksum | cut -d' ' -f1)"
 base=$((20000 + (hash % 1000) * 10))
 
 mkdir -p "$root/.state"
-cat >"$root/.state/ports.env" <<EOT
+# A task can read the file while another one starts, so replace it in one step.
+tmp="$(mktemp "$root/.state/ports.env.XXXXXX")"
+cat >"$tmp" <<EOT
 BASE_PORT=$base
 REGISTRY_PORT=$base
 VM_SSH_PORT=$((base + 1))
 HTTP_PORT=$((base + 2))
 VNC_PORT=$((base + 3))
 EOT
+chmod 644 "$tmp"
+mv -f -- "$tmp" "$root/.state/ports.env"
 echo "$root/.state/ports.env"
