@@ -1,0 +1,9 @@
+[Unit]
+Description=Report that the VPN join failed
+Documentation=file:///usr/libexec/fedora-agentic/vpn-join-failed
+# The join unit starts this after each failed attempt. Do not limit these starts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/fedora-agentic/vpn-join-failed

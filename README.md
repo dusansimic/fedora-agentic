@@ -204,7 +204,13 @@ It enables linger, so user services and tmux sessions run after logout.
 The service `fedora-agentic-vpn-join` joins Tailscale and NetBird at boot.
 It starts only if a file exists in `/etc/fedora-agentic/secrets/`.
 The service deletes a key file after a successful join.
-If a join fails, the service keeps the file and retries every 30 seconds, at most 5 times per hour.
+If a join fails, the service keeps the file and tries again.
+It makes 5 attempts in total. The wait grows: about 30 s, 1.5 min, 5 min and 15 min.
+After a reboot, it makes 5 new attempts if a key file is still there.
+
+After the fifth failure, the service stops in the `failed` state.
+The journal gets an error.
+You see a notice when you log in with SSH and on the console.
 
 | File | Content |
 | --- | --- |
@@ -215,7 +221,13 @@ If a join fails, the service keeps the file and retries every 30 seconds, at mos
 
 The Kickstart file writes these files for you (`TAILSCALE_AUTHKEY`, `NETBIRD_SETUPKEY`, ...).
 You can also create them by hand with mode 0600 and owner root.
-Then run `sudo systemctl restart fedora-agentic-vpn-join`.
+Then run this command. It also tries again after a failure:
+
+```sh
+sudo systemctl reset-failed fedora-agentic-vpn-join && sudo systemctl restart fedora-agentic-vpn-join
+```
+
+`reset-failed` sets the attempt count to zero.
 Check the log with `journalctl -u fedora-agentic-vpn-join`.
 
 To join by hand:
