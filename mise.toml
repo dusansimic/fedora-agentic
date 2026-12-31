@@ -63,7 +63,7 @@ _GH_TOK="$tok" "${pin[@]}" podman build "${args[@]}" .
 '''
 
 [tasks.lint]
-description = "shellcheck, shfmt, ruff, hadolint, arbitre, taplo, Kickstart, install screen and ISO tests"
+description = "shellcheck, shfmt, ruff, hadolint, arbitre, taplo, Kickstart, install screen, ISO and cleanup installer tests"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -96,9 +96,9 @@ if compgen -G ".github/workflows/*.y*ml" >/dev/null; then arbitre; fi
 taplo check mise.toml
 # Renders sample Kickstart files (SIGNED=0 and 1) and runs ksvalidator on them.
 command -v ksvalidator >/dev/null || { echo 'ksvalidator not found' >&2; exit 1; }
-# The three tests have separate temporary directories, so they run in parallel.
+# The tests have separate temporary directories, so they run in parallel.
 pids=()
-for t in kickstart-render ask iso-args; do
+for t in kickstart-render ask iso-args install-cleanup; do
   tests/$t.sh >/dev/null &
   pids+=($!)
 done
@@ -154,6 +154,10 @@ run = "tests/kickstart-render.sh"
 description = "Test the text install screen and the values of the iso task (host only, no root, no network)"
 run = ["tests/ask.sh", "tests/iso-args.sh"]
 
+[tasks."test:cleanup-install"]
+description = "Test scripts/install-cleanup.sh in temporary root folders (host only, no root, no network)"
+run = "tests/install-cleanup.sh"
+
 [tasks."test:gui"]
 description = "Test the install window and its launcher in a Fedora container (podman, no VM, no root)"
 run = "tests/gui.sh"
@@ -171,6 +175,23 @@ flag "--tailscale-args <args>" help="Extra 'tailscale up' arguments. Use --tails
 flag "--channel <channel>" help="Image channel: stable or latest" default="stable"
 '''
 run = "scripts/iso.sh"
+
+[tasks."cleanup:install"]
+description = "Install the automatic cleanup on this normal Fedora host (asks for sudo)"
+# sudo asks for a password on the terminal.
+interactive = true
+usage = '''
+flag "--dry-run" help="Print each action and change nothing"
+flag "--uninstall" help="Remove what the task installed"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+[[ "${usage_dry_run:-}" != true ]] || args+=(--dry-run)
+[[ "${usage_uninstall:-}" != true ]] || args+=(--uninstall)
+exec sudo "$PWD/scripts/install-cleanup.sh" "${args[@]}"
+'''
 
 [tasks."vm:registry"]
 description = "Start the local registry (rootless podman), push the local image and sign it with a throwaway key"

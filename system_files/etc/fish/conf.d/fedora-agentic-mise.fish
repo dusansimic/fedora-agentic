@@ -15,4 +15,12 @@ if status is-interactive
         and test (id -u) -ne 0
         echo "fedora-agentic: run 'mise run agentic:bootstrap' to set up this account."
     end
+    # agentic-clean writes one line here when the disk stays full.
+    set -l warning $state_dir/fedora-agentic/disk-warning
+    if test -f "$warning"
+        and test -r "$warning"
+        and test -s "$warning"
+        and test (id -u) -ne 0
+        command cat "$warning"
+    end
 end

@@ -4,8 +4,9 @@
 # The last checks change the VM: they push signed images to the test registry,
 # stage an update and reboot once. After them the VM runs a derived image, not the
 # first one. The test users (erin, bob, carol, dave) are removed at the start and at
-# the end, so `mise run vm:test` can run twice in a row. Helper images on the host
-# are removed when the script ends. Needs cosign and podman (run with mise).
+# the end, and the cleanup checks remove their Docker data, so `mise run vm:test`
+# can run twice in a row. Helper images on the host are removed when the script
+# ends. Needs cosign and podman (run with mise).
 # shellcheck disable=SC2329,SC2016
 set -uo pipefail
 
@@ -702,6 +703,185 @@ EOF
 	done
 }
 
+# --- Automatic cleanup -----------------------------------------------------
+# The test data of erin has names that start with fa-clean.
+t_clean_timer() {
+	set -e
+	[[ "$(vm erin 'systemctl --user is-active fedora-agentic-cleanup.timer')" == active ]]
+	# ConditionUser=!root: the user manager of root starts neither unit.
+	admin bash -s <<'EOF'
+set -euo pipefail
+sudo systemctl start user@0.service
+trap 'sudo systemctl stop user@0.service' EXIT
+for unit in fedora-agentic-cleanup.timer fedora-agentic-cleanup.service; do
+	sudo XDG_RUNTIME_DIR=/run/user/0 systemctl --user start "$unit"
+	out="$(sudo XDG_RUNTIME_DIR=/run/user/0 systemctl --user show \
+		-p ActiveState -p ConditionResult -p ConditionTimestampMonotonic "$unit")"
+	echo "root $unit: $out"
+	grep -qx ActiveState=inactive <<<"$out"
+	grep -qx ConditionResult=no <<<"$out"
+	# The condition was checked: "no" is also the value of a unit that never started.
+	grep -qx 'ConditionTimestampMonotonic=[1-9][0-9]*' <<<"$out"
+done
+EOF
+}
+
+# Make the data, start the service of erin, then check each item.
+t_clean_data() {
+	vm erin bash -s <<'EOF'
+set -euo pipefail
+state=$HOME/.local/state/fedora-agentic
+alpine=docker.io/library/alpine
+hello=docker.io/library/hello-world
+# No timer run while the data is made.
+systemctl --user stop fedora-agentic-cleanup.timer
+trap 'systemctl --user start fedora-agentic-cleanup.timer' EXIT
+mkdir -p ~/fa-clean/ctx
+cd ~/fa-clean
+now="$(date +%s)"
+old=$((now - 30 * 86400))
+run="$now-$RANDOM"
+# build NAME TIME [OPTIONS]: an image with its own content and this creation time.
+# Without -t the image has no tag. Prints the image ID.
+build() {
+	local name="$1" time="$2"
+	shift 2
+	printf 'FROM %s\nRUN echo %s-%s >/marker\nRUN echo done >/done\n' "$alpine" "$name" "$run" |
+		podman build -q --timestamp "$time" "$@" -f - ctx
+}
+podman pull -q "$alpine" >/dev/null
+
+untagged_old="$(build old "$old")"
+untagged_new="$(build new "$now")"
+[[ "$(podman image inspect -f '{{.Created.Unix}}' "$untagged_old")" == "$old" ]]
+
+build tagged "$old" -t localhost/fa-clean:tagged >/dev/null
+# The layer below the tag is an old image without a tag.
+layer="$(podman image inspect -f '{{.Parent}}' localhost/fa-clean:tagged)"
+[[ -n "$layer" ]]
+[[ "$(podman image inspect -f '{{len .RepoTags}}' "$layer")" == 0 ]]
+
+podman pull -q "$hello" >/dev/null
+digest="$(podman image inspect -f '{{.Digest}}' "$hello")"
+podman rmi "$hello" >/dev/null
+podman pull -q "$hello@$digest" >/dev/null
+by_digest="$(podman image inspect -f '{{.Id}}' "$hello@$digest")"
+[[ "$(podman image inspect -f '{{len .RepoTags}}' "$by_digest")" == 0 ]]
+# Older than the limit of 7 days, or "stays" proves nothing.
+(($(podman image inspect -f '{{.Created.Unix}}' "$by_digest") < now - 8 * 86400))
+
+# A leftover build container that uses an old image without a tag.
+used="$(build used "$old")"
+buildah from --name fa-clean-buildah "$used" >/dev/null
+
+podman volume create fa-clean-vol >/dev/null
+podman run --rm -v fa-clean-vol:/v "$alpine" sh -c 'echo keep >/v/file'
+
+docker volume create fa-clean-vol >/dev/null
+docker run --name fa-clean-ctr -v fa-clean-vol:/v "$alpine" sh -c 'echo keep >/v/file'
+
+# Build cache of RUN --mount=type=cache: one old folder and one new folder.
+cache=/var/tmp/buildah-cache-$(id -u)
+cache_build() {
+	printf 'FROM %s\nRUN --mount=type=cache,id=%s,target=/c echo %s >/c/%s\n' "$alpine" "$1" "$run" "$1" |
+		podman build -q -f - ctx >/dev/null
+}
+cache_build fa-clean-old
+podman unshare find "$cache" -exec touch -h -d '30 days ago' {} +
+cache_build fa-clean-new
+[[ "$(podman unshare find "$cache" -name 'fa-clean-*' -type f | wc -l)" == 2 ]]
+
+# toolbox reads stdin, and stdin is this script.
+toolbox create -y fa-clean-box </dev/null
+toolbox run -c fa-clean-box true </dev/null
+podman stop fa-clean-box >/dev/null
+box_image="$(podman inspect -f '{{.Image}}' fa-clean-box)"
+
+# "run --auto" does nothing if the last run is newer than 24 hours.
+rm -f "$state/cleanup.json"
+rc=0
+systemctl --user start fedora-agentic-cleanup.service || rc=$?
+journalctl --user -u fedora-agentic-cleanup.service -b -o cat --no-pager || true
+echo "start: rc=$rc"
+((rc == 0))
+[[ "$(systemctl --user show -p Result --value fedora-agentic-cleanup.service)" == success ]]
+test -s "$state/cleanup.json"
+
+echo "old image without a tag: deleted"
+if podman image exists "$untagged_old"; then exit 1; fi
+echo "new image without a tag: stays"
+podman image exists "$untagged_new"
+echo "old tagged image and its layers: stay"
+podman image exists "$layer"
+podman run --rm localhost/fa-clean:tagged cat /marker /done
+echo "image pulled by digest: stays"
+podman image exists "$by_digest"
+echo "leftover buildah container and its image: stay"
+podman image exists "$used"
+podman container exists fa-clean-buildah
+echo "build cache: the old folder is deleted, the new one stays"
+[[ "$(podman unshare find "$cache" -name 'fa-clean-*' -type f -printf '%f\n')" == fa-clean-new ]]
+echo "Podman volume: stays"
+[[ "$(podman run --rm -v fa-clean-vol:/v "$alpine" cat /v/file)" == keep ]]
+echo "stopped Docker container and its volume: stay"
+[[ "$(docker inspect -f '{{.State.Status}}' fa-clean-ctr)" == exited ]]
+[[ "$(docker run --rm -v fa-clean-vol:/v "$alpine" cat /v/file)" == keep ]]
+echo "stopped toolbox and its image: stay, the toolbox starts again"
+podman container exists fa-clean-box
+podman image exists "$box_image"
+out="$(toolbox run -c fa-clean-box cat /etc/os-release </dev/null)"
+grep -q '^NAME=' <<<"$out"
+# The podman load check uses this image later.
+podman rmi -f "$by_digest" >/dev/null
+EOF
+}
+
+# The Docker data is not in the home of erin, so it does not go away with erin.
+# Runs also after a failed check.
+clean_docker_cleanup() {
+	vm erin 'docker rm -f fa-clean-ctr; docker volume rm -f fa-clean-vol' >/dev/null 2>&1 || true
+}
+
+t_clean_limits() {
+	set -e
+	local out
+	out="$(vm erin 'docker buildx inspect default')"
+	echo "$out"
+	# Docker reads 30GB as 30 GiB.
+	grep -Eq '^ *Reserved Space: +5GiB$' <<<"$out"
+	grep -Eq '^ *Max Used Space: +30GiB$' <<<"$out"
+	grep -Eq '^ *Min Free Space: +50GiB$' <<<"$out"
+	out="$(admin 'systemd-analyze cat-config systemd/journald.conf')"
+	[[ "$(grep '^SystemMaxUse=' <<<"$out" | tail -n1)" == SystemMaxUse=1G ]]
+	out="$(admin 'systemd-analyze cat-config systemd/coredump.conf')"
+	[[ "$(grep '^MaxUse=' <<<"$out" | tail -n1)" == MaxUse=1G ]]
+	# journald itself reports the limit that it uses.
+	out="$(admin 'sudo journalctl -b -u systemd-journald -o cat --no-pager')"
+	out="$(grep '^System Journal' <<<"$out" | tail -n1)"
+	echo "$out"
+	grep -Eq 'max 1(\.0)?G,' <<<"$out"
+}
+
+# A hand-made warning file: interactive bash and fish show it, other shells do not.
+t_clean_message() {
+	vm erin bash -s <<'EOF'
+set -euo pipefail
+file=$HOME/.local/state/fedora-agentic/disk-warning
+text='vmtest: the disk is almost full'
+mkdir -p "${file%/*}"
+echo "$text" >"$file"
+trap 'rm -f "$file"' EXIT
+for shell in bash fish; do
+	out="$($shell -lic true </dev/null)"
+	echo "$shell interactive: $out"
+	grep -qF "$text" <<<"$out"
+	out="$($shell -lc true </dev/null)"
+	echo "$shell not interactive: $out"
+	[[ "$out" != *"$text"* ]]
+done
+EOF
+}
+
 check "1 booted image is ours" t_image
 check "1b first-boot unit staged a verified image" t_firstboot_sig
 check "1c system running (no failed units)" t_running
@@ -731,7 +911,14 @@ check "S5 closed session keeps its screen and takes it back" t_screen_back
 check "S6 AGENTIC_SCREEN_KEEP: the screen and its files go away" t_screen_expires
 check "S7 no failed units after the screen checks" t_screen_units
 screen_cleanup
-# T1 reads all AVC denials since boot, so it also covers the screen checks above.
+clean_docker_cleanup # what an interrupted run left
+check "C1 cleanup timer: active for erin, not for root" t_clean_timer
+check "C2 cleanup service of erin deletes and keeps the right data" t_clean_data
+clean_docker_cleanup
+check "C3 limits: Docker build cache, journal, core dumps" t_clean_limits
+check "C4 disk warning at login: bash and fish" t_clean_message
+check "C5 no failed units after the cleanup checks" t_screen_units
+# T1 reads all AVC denials since boot, so it also covers the screen and cleanup checks above.
 check "T1 authorized_keys ssh_home_t, enforcing, no AVC" t_selinux
 check "D9 root file system is ext4" t_ext4
 check "D10 swap partition, zswap Y, no zram" t_swap

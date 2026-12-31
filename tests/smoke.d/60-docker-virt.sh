@@ -45,6 +45,13 @@ dockerd --validate --config-file /etc/docker/daemon.json
 	echo "FAIL: docker default bind is not 127.0.0.1" >&2
 	exit 1
 }
+# Build cache limit: kept when the disk is full, maximum size, and free space goal.
+sizes="$(jq -r '.builder.gc | select(.enabled) |
+	"\(.defaultReservedSpace) \(.defaultMaxUsedSpace) \(.defaultMinFreeSpace)"' /etc/docker/daemon.json)"
+[[ "$sizes" == "5GB 30GB 50GB" ]] || {
+	echo "FAIL: docker build cache limit is wrong: $sizes" >&2
+	exit 1
+}
 
 getent group docker
 getent group libvirt

@@ -90,6 +90,27 @@ fi
 
 # 3. Optional rootless Docker.
 if ((rootless_docker)); then
+	# Rootless Docker does not read /etc/docker/daemon.json. Give it the same build
+	# cache limit before the setup tool starts the daemon. Never change a present file.
+	docker_config="${XDG_CONFIG_HOME:-$HOME/.config}/docker/daemon.json"
+	if [[ -e "$docker_config" || -L "$docker_config" ]]; then
+		summary+=("kept $docker_config, no build cache limit added")
+	else
+		mkdir -p "${docker_config%/*}"
+		cat >"$docker_config" <<'JSON'
+{
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultReservedSpace": "5GB",
+      "defaultMaxUsedSpace": "30GB",
+      "defaultMinFreeSpace": "50GB"
+    }
+  }
+}
+JSON
+		summary+=("build cache limit set in $docker_config")
+	fi
 	echo "==> Installing rootless Docker"
 	if dockerd-rootless-setuptool.sh install; then
 		# Own drop-in: never edit config.toml, an adopted repository can own it.

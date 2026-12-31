@@ -1,5 +1,13 @@
 {
   "ip": "127.0.0.1",
   "ip-forward-no-drop": true,
-  "log-driver": "journald"
+  "log-driver": "journald",
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultReservedSpace": "5GB",
+      "defaultMaxUsedSpace": "30GB",
+      "defaultMinFreeSpace": "50GB"
+    }
+  }
 }
