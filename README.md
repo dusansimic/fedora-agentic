@@ -49,6 +49,8 @@ Other settings in the image:
 - `DISABLE_AUTOUPDATER=1` stops claude from updating itself into read-only `/usr`.
 - Docker uses `ip-forward-no-drop` so libvirt networks keep working.
 - Docker uses the journald log driver.
+- Old build caches are removed automatically. See [Automatic cleanup](#automatic-cleanup).
+- The Docker build cache has a limit of 30 GiB, the journal 1 GiB and core dumps 1 GiB.
 - inotify limits are high for file watchers (`60-fedora-agentic.conf`).
 - Avahi (mDNS) is off. firewalld is on. See [Firewall](#firewall).
 - `podman.socket` (system) is disabled because Docker owns the socket.
@@ -447,6 +449,82 @@ The service log is in `journalctl --user -u fedora-agentic-screend`.
 
 Rootless Podman works without setup.
 
+### Automatic cleanup
+
+Builds of many agents can fill the disk. The program `agentic-clean` removes old build data of your user.
+A timer starts it each hour, but it cleans only one time each day.
+If the disk is 85% full or more, it cleans at most every 6 hours. If normal rules are not sufficient, it applies the strict rules.
+
+| Item | Data | Normal rule | Strict rule |
+| --- | --- | --- | --- |
+| `podman` | Podman images without a tag | created more than 7 days ago | 1 day |
+| `go` | Go build cache | at most 30 GiB, the oldest entries go first | 10 GiB |
+| `golangci-lint` | golangci-lint cache | at most 2 GiB | 1 GiB |
+| `cargo` | Rust build folders. The finished programs stay | no build for 21 days | same |
+| `npm` | npm cache | deleted if it is larger than 5 GiB | 1 GiB |
+| `npx` | packages in `~/.npm/_npx` | not used for 14 days | 7 days |
+| `grype` | Grype database | no update for 7 days | same |
+| `buildah-cache` | Podman cache of `RUN --mount=type=cache` | not used for 14 days | same |
+
+It never deletes containers (also stopped ones and toolboxes), volumes, images with a tag, Docker images,
+Git worktrees or VM disks. It does not touch data that a running build uses.
+
+```sh
+agentic-clean status                   # size and rule of each item
+agentic-clean run --dry-run            # show what the normal rules would delete
+agentic-clean run --strict --only go   # apply a rule now
+journalctl --user -u fedora-agentic-cleanup
+```
+
+If the disk is 90% full or more after a cleanup, you see a message at login.
+Then look for data that only you can delete, for example VM disks, tagged images and old worktrees.
+
+To change a value, write only this value to `~/.config/fedora-agentic/cleanup.toml`.
+The admin can do the same for all users in `/etc/fedora-agentic/cleanup.toml`. Your file has priority.
+
+```toml
+enabled = true         # false stops the automatic cleanup
+strict_percent = 85
+warn_percent = 90
+
+[go]
+max_gib = 60
+strict_max_gib = 20
+
+[podman]
+max_age_days = 14
+strict_max_age_days = 2
+
+[npx]
+enabled = false        # each item has this key
+```
+
+The size items (`go`, `golangci-lint`, `npm`) have `max_gib` and `strict_max_gib`. The other items have `max_age_days`.
+Only `podman` and `npx` also have `strict_max_age_days`.
+If a file has an error, nothing is deleted and the service fails with a message.
+
+To stop the timer of your user: `systemctl --user mask --now fedora-agentic-cleanup.timer`.
+
+Docker limits its build cache itself, at 30 GiB. If less than 50 GiB of the disk is free, it goes down to 5 GiB.
+The values are in `/etc/docker/daemon.json`. If you changed this file on a host, an update keeps your version.
+Then add the `builder` key from [daemon.json](system_files/etc/docker/daemon.json) by hand and restart Docker.
+For rootless Docker, the bootstrap task writes the same limit, but only if you have no `~/.config/docker/daemon.json`.
+
+#### On a normal Fedora host
+
+You can use the same cleanup on a Fedora host that does not run this image. Run this in the repository:
+
+```sh
+mise run cleanup:install --dry-run     # show each action
+mise run cleanup:install
+mise run cleanup:install --uninstall
+```
+
+The task asks for `sudo`. It installs the program, the timer and the three limits.
+It does not change a file that it did not install, and it adds only the `builder` key to `/etc/docker/daemon.json`.
+**It does not restart Docker**, because this stops all running containers. It prints the command.
+The message at login is only in the image. On other hosts, look at `agentic-clean status`.
+
 ### Virtual machines
 
 | URI | Needs | Use |
@@ -483,8 +561,8 @@ keys/cosign.pub        public signing key (maintainer adds it)
 kickstart/             Kickstart template, install screen (launch.sh, gui.py, ask.sh) and README
 containers/iso-builder image with the tools for the ISO build
 containers/gui-test    image with GTK and a headless display for test:gui
-scripts/               channel.sh, ports.sh, render-kickstart.sh, iso.sh, build-iso.sh, vm.sh
-tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, ask.sh, gui.sh + gui/, launch.sh, iso-args.sh, vm-acceptance.sh
+scripts/               channel.sh, ports.sh, render-kickstart.sh, iso.sh, build-iso.sh, vm.sh, install-cleanup.sh
+tests/                 container-smoke.sh + smoke.d/, unit/, lib/, kickstart-render.sh, ask.sh, gui.sh + gui/, launch.sh, iso-args.sh, install-cleanup.sh, vm-acceptance.sh
 .github/workflows/     CI build, test, push, sign
 ```
 
@@ -495,11 +573,13 @@ Install the tools with `mise install`. Then run `mise run <task>`.
 | Task | Action |
 | --- | --- |
 | `build [tag] [--channel stable\|latest]` | Build the image as `localhost/fedora-agentic:<dir-name>` (`<dir-name>-latest` for `latest`). |
-| `lint` | shellcheck, shfmt, ruff, hadolint, [arbitre](https://arbitre.jdx.dev), taplo, and the tests of `test:kickstart` and `test:iso`. |
+| `lint` | shellcheck, shfmt, ruff, hadolint, [arbitre](https://arbitre.jdx.dev), taplo, and the tests of `test:kickstart`, `test:iso` and `test:cleanup-install`. |
 | `test:unit` | Python unit tests in `tests/unit/`. They need no X, systemd or root. |
 | `test:smoke [tag] [--channel stable\|latest]` | Run `tests/container-smoke.sh` in the local image. |
 | `test:kickstart` | Test `scripts/render-kickstart.sh` (no root, no network). |
 | `test:iso` | Test the text install screen and the values of `iso` (no root, no network). |
+| `test:cleanup-install` | Test `scripts/install-cleanup.sh` in temporary folders (no root, no network). |
+| `cleanup:install [--dry-run] [--uninstall]` | Install the [automatic cleanup](#on-a-normal-fedora-host) on a normal Fedora host. |
 | `test:gui` | Test the install window and its launcher in a container (rootless Podman, no VM). |
 | `ports` | Write `.state/ports.env` (ports 20000-29999, from a hash of the repo path). |
 | `kickstart` | Render `.state/<hostname>.ks`. See [kickstart/README.md](kickstart/README.md). |
@@ -615,6 +695,11 @@ File: `.github/workflows/build.yml`.
 - Your own `developer_instructions` in `~/.codex/config.toml` replace the system text about screens.
   The tools still work.
 - The system settings of Claude Code set `BASH_ENV`. Your own value in the Claude settings has no effect.
+- The automatic cleanup knows only the default cache locations. If you set `GOCACHE`, `CARGO_HOME` or
+  `npm_config_cache`, that cache is not cleaned. A `docker buildx` builder of your own also has its own cache.
+- The automatic cleanup cannot see a build that uses the Podman API socket.
+  If such a build uses an old layer without a tag at the same moment, it can fail one time. Start it again.
+- The Kickstart admin has no linger, so the cleanup timer of this user runs only while the user is logged in.
 - Rawhide (`latest`) can break at any time.
 - The docker.com repo can lag a new Fedora release.
   `35-docker.sh` then falls back to the repo of an older release (at most two back) and prints a warning.

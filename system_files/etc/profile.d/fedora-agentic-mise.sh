@@ -15,5 +15,12 @@ case "$-" in
 			[ -x /usr/libexec/fedora-agentic/user-bootstrap ] && [ "$(id -u)" -ne 0 ]; then
 			echo "fedora-agentic: run 'mise run agentic:bootstrap' to set up this account."
 		fi
+		# agentic-clean writes one line here when the disk stays full.
+		__fedora_agentic_warning="${XDG_STATE_HOME:-$HOME/.local/state}/fedora-agentic/disk-warning"
+		if [ -f "$__fedora_agentic_warning" ] && [ -r "$__fedora_agentic_warning" ] &&
+			[ -s "$__fedora_agentic_warning" ] && [ "$(id -u)" -ne 0 ]; then
+			cat "$__fedora_agentic_warning"
+		fi
+		unset __fedora_agentic_warning
 		;;
 esac

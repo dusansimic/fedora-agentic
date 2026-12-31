@@ -1,0 +1,11 @@
+[Unit]
+Description=Remove old build caches of this user
+ConditionUser=!root
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/agentic-clean run --auto
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=idle
+TimeoutStartSec=1h
