@@ -787,9 +787,10 @@ cache_build() {
 		podman build -q -f - ctx >/dev/null
 }
 cache_build fa-clean-old
+[[ -n "$(podman unshare find "$cache" -name fa-clean-old -type f)" ]]
+# Last: to list a folder makes its access time new, and then the folder stays.
 podman unshare find "$cache" -exec touch -h -d '30 days ago' {} +
 cache_build fa-clean-new
-[[ "$(podman unshare find "$cache" -name 'fa-clean-*' -type f | wc -l)" == 2 ]]
 
 # toolbox reads stdin, and stdin is this script.
 toolbox create -y fa-clean-box </dev/null
@@ -818,7 +819,7 @@ echo "image pulled by digest: stays"
 podman image exists "$by_digest"
 echo "leftover buildah container and its image: stay"
 podman image exists "$used"
-podman container exists fa-clean-buildah
+podman container exists --external fa-clean-buildah
 echo "build cache: the old folder is deleted, the new one stays"
 [[ "$(podman unshare find "$cache" -name 'fa-clean-*' -type f -printf '%f\n')" == fa-clean-new ]]
 echo "Podman volume: stays"
